@@ -35,7 +35,18 @@ def init_db(factory):
                 for role in roles:
                     quoted_role = engine.dialect.identifier_preparer.quote(role)
                     connection.execute(text(f'REVOKE ALL ON TABLE {name} FROM {quoted_role}'))
+        user_columns = {column['name'] for column in inspect(connection).get_columns('users')}
+        if 'platform' not in user_columns:
+            if engine.dialect.name == 'postgresql':
+                connection.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS platform VARCHAR(20) NOT NULL DEFAULT 'telegram'"))
+            else:
+                connection.execute(text("ALTER TABLE users ADD COLUMN platform VARCHAR(20) NOT NULL DEFAULT 'telegram'"))
         order_columns = {column['name'] for column in inspect(connection).get_columns('orders')}
+        if 'platform' not in order_columns:
+            if engine.dialect.name == 'postgresql':
+                connection.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform VARCHAR(20) NOT NULL DEFAULT 'telegram'"))
+            else:
+                connection.execute(text("ALTER TABLE orders ADD COLUMN platform VARCHAR(20) NOT NULL DEFAULT 'telegram'"))
         if 'delivered_at' not in order_columns:
             timestamp_type = ('TIMESTAMP WITH TIME ZONE' if engine.dialect.name == 'postgresql'
                               else 'DATETIME')

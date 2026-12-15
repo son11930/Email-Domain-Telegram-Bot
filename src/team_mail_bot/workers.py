@@ -19,7 +19,9 @@ def credits(units: int) -> str:
 def discord_user(data: dict) -> str:
     name = data.get('user_name')
     name = ' '.join(name.split())[:80] if isinstance(name, str) else ''
-    return f"{name or 'ไม่ระบุชื่อ'} (ID {data.get('user_id', '')})"
+    platform = data.get('platform')
+    prefix = f"[{platform.capitalize()}] " if platform in ('telegram', 'discord', 'web') else ''
+    return f"{prefix}{name or 'ไม่ระบุชื่อ'} (ID {data.get('user_id', '')})"
 
 
 def split_email_lines(emails: list[str], limit: int = 4000) -> list[str]:

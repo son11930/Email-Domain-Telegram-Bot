@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ title }} · Nethinat Mail Service</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500&family=Kodchasan:wght@500;600;700&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/login.css">
+</head>
+<body{% if error %} class="is-error" data-has-error="true"{% endif %}>
+  <canvas id="ocean-canvas" aria-hidden="true"></canvas>
+  <canvas id="fx-canvas" aria-hidden="true"></canvas>
+  <div class="vignette" aria-hidden="true"></div>
+
+  <div class="top-actions">
+    <div class="brand-pill">
+      <svg width="16" height="16" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <path d="M5 20C5 13 10 8 16 8C22 8 27 13 27 20C27 23 23 25 16 25C9 25 5 23 5 20Z" fill="#f7dce6" stroke="#0b4965" stroke-width="2" />
+        <circle cx="16" cy="18" r="4" fill="#fffdfb" stroke="#2557e8" stroke-width="1.8" />
+      </svg>
+      <span>Nethinat Mail Service · Admin</span>
+    </div>
+    <button type="button" class="icon-btn" id="theme-toggle" aria-label="สลับโหมดกลางวันและทะเลลึก" aria-pressed="false" title="สลับโหมดสี"></button>
+  </div>
+
+  <main class="stage">
+    <section class="login-card" id="login-card" aria-label="เข้าสู่ระบบแอดมิน">
+      <div class="card-glare"></div>
+
+      <div class="card-head">
+        <div class="app-mark" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
+            <path d="M5 20C5 13 10 8 16 8C22 8 27 13 27 20C27 23 23 25 16 25C9 25 5 23 5 20Z" fill="#f7dce6" stroke="#0b4965" stroke-width="1.8" />
+            <circle cx="16" cy="18" r="4" fill="#fffdfb" stroke="#2557e8" stroke-width="1.6" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="card-title">เข้าสู่ระบบ Nethinat Mail</h1>
+          <p class="card-sub">ศูนย์จัดการแอดมิน · Pearl City Underwater</p>
+        </div>
+      </div>
+
+      <form class="pane is-active" id="pane-signin" action="/login" method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+
+        <div class="field">
+          <label for="email">อีเมลแอดมิน (Supabase Auth)</label>
+          <div class="input-wrap">
+            <input id="email" name="email" type="email" placeholder="admin@nethinatservice.com" autocomplete="username" maxlength="254" required>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="password">รหัสผ่าน</label>
+          <div class="input-wrap">
+            <input id="password" name="password" type="password" placeholder="กรอกรหัสผ่านแอดมิน" autocomplete="current-password" maxlength="1024" required>
+            <button type="button" class="toggle-pw" id="toggle-pw">แสดง</button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn-primary">เข้าสู่ระบบ</button>
+        <div class="error-msg" id="error-msg" role="alert">{{ error or '' }}</div>
+      </form>
+
+      <div class="card-foot">
+        ใช้บัญชี Supabase Auth ที่เจ้าของระบบอนุญาต · ทุกการแก้ไขมีประวัติตรวจสอบ
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/login-ocean.js"></script>
+</body>
+</html>

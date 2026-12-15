@@ -17,6 +17,7 @@ from .models import (
     BankTopup,
     Checkpoint,
     Email,
+    GatewayTopup,
     Ledger,
     Order,
     OrderItem,
@@ -32,6 +33,12 @@ UNITS = 100_000_000
 MAX_UNITS = 9_000_000_000_000_000
 BANK_RATE_SATANG = 3_450
 MAX_BANK_RATE_SATANG = 1_000_000_000
+VALID_PLATFORMS = ('telegram', 'discord', 'web')
+
+def validate_platform(value):
+    if not isinstance(value, str) or value not in VALID_PLATFORMS:
+        raise DomainError('Invalid platform')
+    return value
 
 class DomainError(Exception):
     """A safe, user-visible validation or business rule failure."""
@@ -158,23 +165,28 @@ class AppService:
             raise DomainError('User not found; send /start first')
         return row
 
-    def ensure_user(self, user_id, name=''):
+    def ensure_user(self, user_id, name='', platform='telegram'):
         positive_id(user_id)
+        platform = validate_platform(platform)
         if not isinstance(name, str):
             raise DomainError('Invalid display name')
         with self.factory.begin() as session:
-            insert_once(session, User, {'id': user_id, 'name': name[:256], 'balance_units': 0}, 'id')
+            insert_once(session, User, {'id': user_id, 'platform': platform, 'name': name[:256], 'balance_units': 0}, 'id')
             user = self._user(session, user_id, True)
             user.name = name[:256]
+            if platform != 'telegram':
+                user.platform = platform
             return dto(user)
 
     def get_user(self, user_id):
         with self.factory() as session:
             return dto(self._user(session, user_id))
 
-    def list_users(self, query=''):
+    def list_users(self, query='', platform='all'):
         with self.factory() as session:
             statement = select(User).order_by(User.id)
+            if platform in VALID_PLATFORMS:
+                statement = statement.where(User.platform == platform)
             if query:
                 search = str(query)
                 statement = statement.where(or_(cast(User.id, String).icontains(search, autoescape=True),
@@ -185,14 +197,16 @@ class AppService:
         with self.factory() as session:
             count = lambda model, *clauses: session.scalar(select(func.count()).select_from(model).where(*clauses))
             paid_bank = count(BankPayment, BankPayment.status == 'paid')
+            paid_gateway = count(GatewayTopup, GatewayTopup.status == 'paid')
             review_bank = count(BankPayment, BankPayment.status == 'needs_review')
             return {'users': count(User), 'available_emails': count(Email, Email.status == 'available'),
-                    'orders': count(Order), 'successful_topups': count(Payment, Payment.status == 'paid') + paid_bank,
+                    'orders': count(Order), 'successful_topups': count(Payment, Payment.status == 'paid') + paid_bank + paid_gateway,
                     'needs_review': count(Payment, Payment.status == 'needs_review') + review_bank,
                     'pending_outbox': count(Outbox, Outbox.status.in_(('pending', 'processing'))),
                     'total_sales_units': session.scalar(select(func.coalesce(func.sum(Order.total_units), 0))),
                     'total_topup_units': session.scalar(select(func.coalesce(func.sum(Payment.amount_units), 0)).where(Payment.status == 'paid')) +
-                                         session.scalar(select(func.coalesce(func.sum(BankTopup.credited_units), 0)).where(BankTopup.status == 'paid')),
+                                         session.scalar(select(func.coalesce(func.sum(BankTopup.credited_units), 0)).where(BankTopup.status == 'paid')) +
+                                         session.scalar(select(func.coalesce(func.sum(GatewayTopup.credited_units), 0)).where(GatewayTopup.status == 'paid')),
                     'price_units': self._price(session), 'bank_rate_satang': self._bank_rate(session)}
 
     def sales_report(self, start_date=None, end_date=None, *, all_time=False):
@@ -512,13 +526,14 @@ class AppService:
                                  .where(OrderItem.order_id == order.id).order_by(OrderItem.id)).all()
         return {**dto(order), 'emails': list(emails)}
 
-    def purchase(self, user_id, quantity, request_key, expected_price_units=None, include_emails=True):
+    def purchase(self, user_id, quantity, request_key, expected_price_units=None, include_emails=True, platform=None):
         globals()['request_key'](request_key)
         if type(quantity) is not int or not 1 <= quantity <= self.max_order_quantity:
             raise DomainError('Invalid order quantity')
         key = f'{user_id}:{request_key}'
         with self.factory.begin() as session:
             user = self._user(session, user_id, True)
+            effective_platform = validate_platform(platform) if platform is not None else (user.platform or 'telegram')
             previous = session.scalar(select(Order).where(Order.request_key == key))
             if previous:
                 result = (self._order(session, previous) if include_emails else dto(previous))
@@ -535,21 +550,35 @@ class AppService:
                 raise DomainError('Not enough emails available; please try again later')
             order_id = str(uuid4())
             self._ledger(session, user, -total, 'order:' + order_id, 'Email purchase')
-            order = Order(id=order_id, user_id=user_id, quantity=quantity, request_key=key,
-                          price_units=price, total_units=total, balance_units=user.balance_units, status='pending')
+            is_direct = effective_platform in ('discord', 'web')
+            order = Order(id=order_id, user_id=user_id, platform=effective_platform, quantity=quantity, request_key=key,
+                          price_units=price, total_units=total, balance_units=user.balance_units,
+                          status='delivered' if is_direct else 'pending',
+                          delivered_at=utcnow() if is_direct else None)
             session.add(order)
             session.flush()
             for email in inventory:
                 email.status = 'allocated'
                 session.add(OrderItem(order_id=order_id, email_id=email.id))
-            self._enqueue(session, 'telegram_order', {'order_id': order_id, 'user_id': user_id}, 'telegram_order:' + order_id)
+            if is_direct:
+                if user.id not in self.admin_ids:
+                    self._enqueue(session, 'discord_order', {
+                        'order_id': order_id, 'user_id': user_id, 'user_name': user.name,
+                        'platform': effective_platform, 'quantity': quantity, 'total_units': total,
+                        'balance_units': user.balance_units, 'status': 'success'},
+                        'discord_order:' + order_id)
+            else:
+                self._enqueue(session, 'telegram_order', {'order_id': order_id, 'user_id': user_id}, 'telegram_order:' + order_id)
             session.flush()
             result = self._order(session, order) if include_emails else dto(order)
             return {**result, 'idempotent_replay': False}
 
-    def list_orders(self):
+    def list_orders(self, platform='all'):
         with self.factory() as session:
-            return [dto(row) for row in session.scalars(select(Order).order_by(Order.created_at.desc()))]
+            statement = select(Order).order_by(Order.created_at.desc())
+            if platform in VALID_PLATFORMS:
+                statement = statement.where(Order.platform == platform)
+            return [dto(row) for row in session.scalars(statement)]
 
     def refund_order(self, actor_id, order_id, reason, request_key):
         actor_id = actor_text(actor_id)
@@ -617,9 +646,10 @@ class AppService:
                 candidate.status = 'paid'
                 payment.topup_id = candidate.id
             payload = {'topup_id': candidate.id if candidate else transaction_id, 'user_id': user_id,
-                       'user_name': user.name,
+                       'user_name': user.name, 'platform': user.platform or 'telegram',
                        'amount_units': payment.amount_units, 'balance_units': user.balance_units}
-            self._enqueue(session, 'telegram_topup', payload, 'telegram_review:' + transaction_id)
+            if (user.platform or 'telegram') == 'telegram':
+                self._enqueue(session, 'telegram_topup', payload, 'telegram_review:' + transaction_id)
             self._enqueue(session, 'discord_topup', payload, 'discord_review:' + transaction_id)
             session.add(Audit(actor_id=actor_id, action='review_payment', details={
                 'transaction_id': transaction_id, 'user_id': user_id, 'reason': reason, 'request_key': request_key}))
@@ -712,9 +742,11 @@ class AppService:
     def _topup_rows(session, user_id=None):
         bank_query = select(BankTopup).order_by(BankTopup.created_at.desc())
         binance_query = select(Topup).order_by(Topup.created_at.desc())
+        gateway_query = select(GatewayTopup).order_by(GatewayTopup.created_at.desc())
         if user_id is not None:
             bank_query = bank_query.where(BankTopup.user_id == user_id)
             binance_query = binance_query.where(Topup.user_id == user_id)
+            gateway_query = gateway_query.where(GatewayTopup.user_id == user_id)
         rows = []
         for row in session.scalars(binance_query):
             rows.append({'id': row.id, 'user_id': row.user_id, 'provider': 'Binance',
@@ -726,6 +758,15 @@ class AppService:
             rows.append({'id': row.id, 'user_id': row.user_id, 'provider': 'ธนาคาร',
                          'base_units': None, 'expected_units': None,
                          'base_satang': row.base_satang, 'expected_satang': row.expected_satang,
+                         'credited_units': row.credited_units, 'status': row.status,
+                         'created_at': aware(row.created_at).isoformat(),
+                         'expires_at': aware(row.expires_at).isoformat()})
+        for row in session.scalars(gateway_query):
+            provider = 'Gateway (USDT)' if row.payment_method == 'USDT_BEP20' else 'Gateway (ธนาคาร)'
+            rows.append({'id': row.id, 'user_id': row.user_id, 'provider': provider,
+                         'platform': row.platform,
+                         'base_units': None, 'expected_units': row.amount_units if row.currency == 'USDT' else None,
+                         'base_satang': None, 'expected_satang': row.amount_satang,
                          'credited_units': row.credited_units, 'status': row.status,
                          'created_at': aware(row.created_at).isoformat(),
                          'expires_at': aware(row.expires_at).isoformat()})
@@ -861,10 +902,101 @@ class AppService:
                          'Bank transfer top-up')
             topup.status = payment.status = 'paid'
             payload = {'topup_id': topup.id, 'user_id': user.id, 'user_name': user.name,
+                       'platform': user.platform or 'telegram',
                        'amount_units': topup.credited_units, 'balance_units': user.balance_units}
-            self._enqueue(session, 'telegram_topup', payload, 'telegram_bank_topup:' + topup.id)
+            if (user.platform or 'telegram') == 'telegram':
+                self._enqueue(session, 'telegram_topup', payload, 'telegram_bank_topup:' + topup.id)
             self._enqueue(session, 'discord_topup', payload, 'discord_bank_topup:' + topup.id)
             return {'status': 'paid', 'topup_id': topup.id}
+
+    def create_gateway_topup(self, user_id, *, gateway_order_id, order_ref, payment_method,
+                             currency, credited_units, expires_at, amount_satang=None,
+                             amount_units=0, platform=None):
+        positive_id(user_id)
+        money(credited_units, True)
+        if not isinstance(gateway_order_id, str) or not gateway_order_id.strip() or len(gateway_order_id) > 128:
+            raise DomainError('Invalid gateway order ID')
+        if not isinstance(order_ref, str) or not order_ref.strip() or len(order_ref) > 128:
+            raise DomainError('Invalid gateway order reference')
+        if not isinstance(expires_at, datetime) or expires_at.tzinfo is None:
+            raise DomainError('Gateway top-up expiry must include timezone')
+        with self.factory.begin() as session:
+            user = self._user(session, user_id, True)
+            effective_platform = validate_platform(platform) if platform is not None else (user.platform or 'telegram')
+            existing = session.scalar(select(GatewayTopup).where(
+                GatewayTopup.gateway_order_id == gateway_order_id.strip()))
+            if existing:
+                return dto(existing)
+            row = GatewayTopup(
+                id=str(uuid4()),
+                gateway_order_id=gateway_order_id.strip(),
+                order_ref=order_ref.strip(),
+                user_id=user_id,
+                platform=effective_platform,
+                payment_method=str(payment_method)[:30],
+                currency=str(currency).upper()[:10],
+                amount_satang=amount_satang,
+                amount_units=amount_units,
+                credited_units=credited_units,
+                status='pending',
+                expires_at=aware(expires_at),
+            )
+            session.add(row)
+            session.flush()
+            return dto(row)
+
+    def complete_gateway_topup(self, gateway_order_id, *, paid_at=None, order_ref=None):
+        if not isinstance(gateway_order_id, str) or not gateway_order_id.strip():
+            raise DomainError('Invalid gateway order ID')
+        with self.factory.begin() as session:
+            row = session.scalar(select(GatewayTopup).where(
+                GatewayTopup.gateway_order_id == gateway_order_id.strip()).with_for_update())
+            if row is None:
+                raise DomainError('Gateway top-up not found')
+            reference = 'gateway:' + row.gateway_order_id
+            previous = session.scalar(select(Ledger).where(Ledger.reference == reference))
+            if previous or row.status == 'paid':
+                return {'status': 'paid', 'topup_id': row.id, 'user_id': row.user_id,
+                        'balance_units': previous.after_units if previous else self._user(session, row.user_id).balance_units}
+            user = self._user(session, row.user_id, True)
+            self._ledger(session, user, row.credited_units, reference, f'Gateway top-up ({row.payment_method})')
+            row.status = 'paid'
+            row.paid_at = aware(paid_at) if isinstance(paid_at, datetime) else utcnow()
+            if order_ref and isinstance(order_ref, str):
+                row.order_ref = order_ref.strip()[:128]
+            payload = {'topup_id': row.id, 'user_id': user.id, 'user_name': user.name,
+                       'platform': row.platform or user.platform or 'telegram',
+                       'amount_units': row.credited_units, 'balance_units': user.balance_units}
+            if (row.platform or user.platform or 'telegram') == 'telegram':
+                self._enqueue(session, 'telegram_topup', payload, 'telegram_gateway_topup:' + row.id)
+            self._enqueue(session, 'discord_topup', payload, 'discord_gateway_topup:' + row.id)
+            return {'status': 'paid', 'topup_id': row.id, 'user_id': user.id, 'balance_units': user.balance_units}
+
+    def mark_gateway_topup_status(self, gateway_order_id, status):
+        if status not in ('expired', 'cancelled', 'failed'):
+            raise DomainError('Invalid gateway top-up status')
+        with self.factory.begin() as session:
+            row = session.scalar(select(GatewayTopup).where(
+                GatewayTopup.gateway_order_id == str(gateway_order_id).strip()).with_for_update())
+            if row is None:
+                raise DomainError('Gateway top-up not found')
+            if row.status == 'pending':
+                row.status = status
+            return dto(row)
+
+    def list_pending_gateway_topups(self):
+        with self.factory() as session:
+            rows = session.scalars(select(GatewayTopup).where(GatewayTopup.status == 'pending').order_by(GatewayTopup.created_at))
+            return [dto(row) for row in rows]
+
+    def get_gateway_topup(self, gateway_order_id):
+        if not isinstance(gateway_order_id, str) or not gateway_order_id.strip():
+            raise DomainError('Invalid gateway order ID')
+        with self.factory() as session:
+            row = session.scalar(select(GatewayTopup).where(GatewayTopup.gateway_order_id == gateway_order_id.strip()))
+            if row is None:
+                raise DomainError('Gateway top-up not found')
+            return dto(row)
 
     def list_payments(self):
         with self.factory() as session:
@@ -974,9 +1106,11 @@ class AppService:
                 candidate.status = 'paid'
                 payment.status, payment.topup_id = 'paid', candidate.id
                 payload = {'topup_id': candidate.id, 'user_id': user.id, 'user_name': user.name,
+                           'platform': user.platform or 'telegram',
                            'amount_units': amount_units,
                            'balance_units': user.balance_units}
-                self._enqueue(session, 'telegram_topup', payload, 'telegram_topup:' + candidate.id)
+                if (user.platform or 'telegram') == 'telegram':
+                    self._enqueue(session, 'telegram_topup', payload, 'telegram_topup:' + candidate.id)
                 self._enqueue(session, 'discord_topup', payload, 'discord_topup:' + candidate.id)
             return {'status': payment.status, 'topup_id': payment.topup_id}
 

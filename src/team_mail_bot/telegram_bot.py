@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
 import re
 import time
 from collections import OrderedDict
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
 from io import BytesIO
@@ -15,9 +16,10 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Router
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from .core import DomainError
+from .core import DomainError, bank_satang_to_units
+from .payment_gateway import PaymentGatewayError
 from .slipok import MAX_IMAGE_BYTES, SlipOKError
 
 LOG = logging.getLogger(__name__)
@@ -112,10 +114,11 @@ class ChatGuard(BaseMiddleware):
 
 
 class TelegramController:
-    def __init__(self, service, settings, slipok=None):
+    def __init__(self, service, settings, slipok=None, gateway=None):
         self.service = service
         self.settings = settings
         self.slipok = slipok
+        self.gateway = gateway
 
     def is_admin(self, user_id: int) -> bool:
         return user_id == self.settings.owner_id or user_id in self.settings.admin_ids
@@ -166,6 +169,12 @@ class TelegramController:
                 return await self.bank_topup(message, user_id, amount // 1_000_000, state)
             if current == 'bank_slip':
                 return await self.verify_bank_slip(message, user_id, state)
+            if current == 'gw_bank_amount':
+                amount = Decimal(parse_amount(text, decimals=2)) / UNITS
+                return await self.gateway_bank_topup(message, user_id, amount, state)
+            if current == 'gw_usdt_amount':
+                amount = Decimal(parse_amount(text, decimals=2)) / UNITS
+                return await self.gateway_usdt_topup(message, user_id, amount, state)
             if current == 'admin_import':
                 return await self.import_preview(message, state)
             if current == 'admin_credit':
@@ -184,6 +193,9 @@ class TelegramController:
             text = 'ข้อมูลไม่ถูกต้อง กรุณาตรวจจำนวน รูปแบบ และขนาดข้อมูล แล้วลองใหม่'
         elif isinstance(exc, DomainError):
             text = str(exc)
+        elif isinstance(exc, PaymentGatewayError):
+            LOG.warning('Payment gateway request failed (%s)', type(exc).__name__)
+            text = 'ระบบชำระเงินขัดข้องชั่วคราว กรุณาลองใหม่ภายหลัง'
         else:
             LOG.error('Telegram action failed (%s)', type(exc).__name__)
             text = 'ระบบขัดข้องชั่วคราว กรุณาลองใหม่ภายหลัง การซื้อที่สำเร็จดูได้ในประวัติ'
@@ -214,9 +226,52 @@ class TelegramController:
                 await state.set_state(action)
                 if action == 'bulk':
                     return await self.say(message, f'พิมพ์จำนวนเมล (1–{self.settings.max_order_quantity})')
+                if self.gateway is not None and getattr(self.settings, 'payment_gateway_configured', True):
+                    return await self.say(message, 'เลือกวิธีเติมเครดิต', keyboard(
+                        [('🏦 โอนเงิน QR พร้อมเพย์ (อัตโนมัติ)', 'method:gw_bank')],
+                        [('💎 เติม USDT (BEP20 อัตโนมัติ)', 'method:gw_usdt')],
+                        [('ยกเลิก', 'menu')]))
                 return await self.say(message, 'เลือกวิธีเติมเครดิต', keyboard(
                     [('Binance Pay / UID', 'method:binance'), ('โอนธนาคาร / ส่งสลิป', 'method:bank')],
                     [('ยกเลิก', 'menu')]))
+            if action == 'method:gw_bank':
+                if self.gateway is None:
+                    return await self.say(message, 'ระบบ Payment Gateway ยังไม่พร้อมใช้งาน')
+                await state.clear()
+                await state.set_state('gw_bank_amount')
+                return await self.say(
+                    message,
+                    'เลือกยอดเงินบาท หรือพิมพ์จำนวนเงินที่ต้องการ (1–100,000 บาท)',
+                    keyboard(
+                        [('150 บาท', 'gwbank:150'), ('300 บาท', 'gwbank:300')],
+                        [('500 บาท', 'gwbank:500'), ('1,000 บาท', 'gwbank:1000')],
+                        [('ยกเลิก', 'menu')],
+                    ),
+                )
+            if action == 'method:gw_usdt':
+                if self.gateway is None:
+                    return await self.say(message, 'ระบบ Payment Gateway ยังไม่พร้อมใช้งาน')
+                await state.clear()
+                await state.set_state('gw_usdt_amount')
+                return await self.say(
+                    message,
+                    'เลือกยอด USDT หรือพิมพ์จำนวนที่ต้องการ (1–10,000 USDT)',
+                    keyboard(
+                        [('5 USDT', 'gwusdt:5'), ('10 USDT', 'gwusdt:10')],
+                        [('20 USDT', 'gwusdt:20'), ('50 USDT', 'gwusdt:50')],
+                        [('ยกเลิก', 'menu')],
+                    ),
+                )
+            if action.startswith('gwbank:'):
+                return await self.gateway_bank_topup(message, user_id, Decimal(action[7:]), state)
+            if action.startswith('gwusdt:'):
+                return await self.gateway_usdt_topup(message, user_id, Decimal(action[7:]), state)
+            if action.startswith('gwcheck:'):
+                return await self.gateway_check_status(message, user_id, action[8:])
+            if action.startswith('gwcancel:'):
+                await self.call('mark_gateway_topup_status', action[9:], 'cancelled')
+                await state.clear()
+                return await self.say(message, 'ยกเลิกคำขอแล้ว หากโอนแล้วกรุณาติดต่อแอดมิน')
             if action == 'method:binance':
                 await state.clear()
                 await state.set_state('topup')
@@ -293,6 +348,160 @@ class TelegramController:
         await self.say(message, f'✅ บันทึกรายการ {order["id"]} แล้ว ระบบกำลังส่งเมล\n'
                        'ดูหรือขอส่งรายการเดิมได้ในประวัติ')
         await self.menu(message, user_id)
+
+    async def gateway_bank_topup(self, message, user_id, amount_thb: Decimal, state):
+        if self.gateway is None:
+            return await self.say(message, 'ระบบ Payment Gateway ยังไม่พร้อมใช้งาน')
+        if not 1 <= amount_thb <= 100_000:
+            raise ValueError('amount_thb')
+        order_ref = f'TG-{user_id}-{uuid4().hex[:8].upper()}'
+        order = await asyncio.to_thread(
+            self.gateway.create_order,
+            user_id=user_id,
+            payment_method='BANK_TRANSFER',
+            amount_baht=float(amount_thb),
+            description=f'Telegram topup {user_id}',
+            order_ref=order_ref,
+        )
+        unique_str = str(order.get('uniqueAmountBaht') or order.get('baseAmountBaht') or amount_thb)
+        unique_satang = int((Decimal(unique_str) * 100).to_integral_value())
+        rate_satang = await self.call('get_bank_rate_satang')
+        credited_units = bank_satang_to_units(unique_satang, rate_satang)
+        raw_exp = str(order.get('expires_at') or '')
+        try:
+            expires_at = datetime.fromisoformat(raw_exp.replace('Z', '+00:00'))
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+        except ValueError:
+            expires_at = datetime.now(UTC) + timedelta(minutes=15)
+        await self.call(
+            'create_gateway_topup',
+            user_id,
+            gateway_order_id=str(order['id']),
+            order_ref=str(order.get('order_ref') or order_ref),
+            payment_method='BANK_TRANSFER',
+            currency='THB',
+            amount_satang=unique_satang,
+            credited_units=credited_units,
+            expires_at=expires_at,
+            platform='telegram',
+        )
+        await state.clear()
+        exp_thai = expires_at.astimezone(ZoneInfo('Asia/Bangkok')).strftime('%H:%M น. เวลาไทย')
+        text = (
+            f'🏦 <b>เติมเครดิตผ่าน PromptPay QR</b>\n'
+            f'ยอดที่ต้องโอน (แตะค้างเพื่อคัดลอก): <code>{unique_satang / 100:.2f}</code> บาท\n'
+            f'เครดิตที่จะได้รับ: <b>{format_units(credited_units)} credit</b>\n'
+            f'เลขอ้างอิง: <code>{escape(str(order.get("order_ref") or order_ref))}</code>\n'
+            f'หมดอายุ: {exp_thai}\n\n'
+            '⚠️ กรุณาสแกน QR หรือโอนยอดให้ตรงเป๊ะตามเศษสตางค์ ระบบจะเติมเครดิตให้อัตโนมัติครับ'
+        )
+        markup = keyboard(
+            [('🔄 เช็คสถานะการโอน', f'gwcheck:{order["id"]}')],
+            [('ยกเลิกคำขอ', f'gwcancel:{order["id"]}'), ('เมนูหลัก', 'menu')],
+        )
+        data_url = str(order.get('qrDataUrl') or '')
+        if data_url and hasattr(message, 'answer_photo'):
+            b64 = data_url.split('base64,', 1)[-1]
+            png_bytes = base64.b64decode(b64)
+            await message.answer_photo(
+                BufferedInputFile(png_bytes, filename='promptpay-qr.png'),
+                caption=text,
+                reply_markup=markup,
+                parse_mode='HTML',
+            )
+            return
+        await message.answer(text, reply_markup=markup, parse_mode='HTML')
+
+    async def gateway_usdt_topup(self, message, user_id, amount_usdt: Decimal, state):
+        if self.gateway is None:
+            return await self.say(message, 'ระบบ Payment Gateway ยังไม่พร้อมใช้งาน')
+        if not 1 <= amount_usdt <= 10_000:
+            raise ValueError('amount_usdt')
+        order_ref = f'TG-{user_id}-{uuid4().hex[:8].upper()}'
+        order = await asyncio.to_thread(
+            self.gateway.create_order,
+            user_id=user_id,
+            payment_method='USDT_BEP20',
+            amount_usdt=float(amount_usdt),
+            description=f'Telegram USDT topup {user_id}',
+            order_ref=order_ref,
+        )
+        unique_str = str(order.get('uniqueAmountUsdt') or amount_usdt)
+        unique_units = int((Decimal(unique_str) * UNITS).to_integral_value())
+        raw_exp = str(order.get('expires_at') or '')
+        try:
+            expires_at = datetime.fromisoformat(raw_exp.replace('Z', '+00:00'))
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+        except ValueError:
+            expires_at = datetime.now(UTC) + timedelta(minutes=15)
+        await self.call(
+            'create_gateway_topup',
+            user_id,
+            gateway_order_id=str(order['id']),
+            order_ref=str(order.get('order_ref') or order_ref),
+            payment_method='USDT_BEP20',
+            currency='USDT',
+            amount_units=unique_units,
+            credited_units=unique_units,
+            expires_at=expires_at,
+            platform='telegram',
+        )
+        await state.clear()
+        wallet = str(order.get('walletAddress') or order.get('qr_payload') or '')
+        exp_thai = expires_at.astimezone(ZoneInfo('Asia/Bangkok')).strftime('%H:%M น. เวลาไทย')
+        text = (
+            f'💎 <b>เติมเครดิตผ่าน USDT (BEP20 / BSC)</b>\n'
+            f'กระเป๋าปลายทาง: <code>{escape(wallet)}</code>\n'
+            f'ยอดที่ต้องโอน: <code>{format_units(unique_units)}</code> USDT\n'
+            f'เครดิตที่จะได้รับ: <b>{format_units(unique_units)} credit</b>\n'
+            f'เลขอ้างอิง: <code>{escape(str(order.get("order_ref") or order_ref))}</code>\n'
+            f'หมดอายุ: {exp_thai}\n\n'
+            '⚠️ โอนผ่านเครือข่าย BNB Smart Chain (BEP20) ให้ตรงยอดทศนิยม ระบบตรวจให้อัตโนมัติครับ'
+        )
+        markup = keyboard(
+            [('🔄 เช็คสถานะการโอน', f'gwcheck:{order["id"]}')],
+            [('ยกเลิกคำขอ', f'gwcancel:{order["id"]}'), ('เมนูหลัก', 'menu')],
+        )
+        await message.answer(text, reply_markup=markup, parse_mode='HTML')
+
+    async def gateway_check_status(self, message, user_id, gateway_order_id):
+        if self.gateway is None:
+            return await self.say(message, 'ระบบ Payment Gateway ยังไม่พร้อมใช้งาน')
+        order = await asyncio.to_thread(self.gateway.get_order_status, gateway_order_id)
+        status = str(order.get('status', '')).upper()
+        if status == 'PAID':
+            paid_at = None
+            raw_paid = order.get('paid_at')
+            if isinstance(raw_paid, str) and raw_paid.strip():
+                try:
+                    paid_at = datetime.fromisoformat(raw_paid.replace('Z', '+00:00'))
+                    if paid_at.tzinfo is None:
+                        paid_at = paid_at.replace(tzinfo=UTC)
+                except ValueError:
+                    paid_at = None
+            result = await self.call(
+                'complete_gateway_topup',
+                gateway_order_id,
+                paid_at=paid_at,
+                order_ref=order.get('order_ref'),
+            )
+            await self.say(
+                message,
+                f'✅ เติมเครดิตสำเร็จแล้ว!\nยอดคงเหลือปัจจุบัน: {format_units(result["balance_units"])} credit',
+                keyboard([('เมนูหลัก', 'menu')]),
+            )
+            return
+        if status in ('EXPIRED', 'CANCELLED'):
+            await self.call('mark_gateway_topup_status', gateway_order_id, status.lower())
+            return await self.say(message, 'คำขอนี้หมดอายุหรือถูกยกเลิกแล้ว กรุณาสร้างรายการใหม่',
+                                  keyboard([('เมนูหลัก', 'menu')]))
+        await self.say(
+            message,
+            '⏳ ยังไม่พบยอดโอนเข้ามา กรุณารอสักครู่แล้วกดเช็คใหม่อีกครั้ง',
+            keyboard([('🔄 เช็คสถานะการโอน', f'gwcheck:{gateway_order_id}')], [('เมนูหลัก', 'menu')]),
+        )
 
     async def topup(self, message, user_id, amount, state):
         request = await self.call('request_topup', user_id, amount)
@@ -536,9 +745,9 @@ class TelegramController:
         await state.clear()
 
 
-def create_router(service, settings, slipok=None) -> Router:
+def create_router(service, settings, slipok=None, gateway=None) -> Router:
     router = Router(name='team_mail')
-    controller = TelegramController(service, settings, slipok)
+    controller = TelegramController(service, settings, slipok, gateway=gateway)
     guard = ChatGuard()
     router.message.outer_middleware(guard)
     router.callback_query.outer_middleware(guard)

@@ -25,6 +25,7 @@ class User(Base):
     __tablename__ = 'users'
     __table_args__ = (CheckConstraint('balance_units >= 0'),)
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    platform: Mapped[str] = mapped_column(String(20), default='telegram', index=True)
     name: Mapped[str] = mapped_column(String(256), default='')
     balance_units: Mapped[int] = mapped_column(BigInteger, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -40,6 +41,7 @@ class Order(Base):
     __tablename__ = 'orders'
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)
+    platform: Mapped[str] = mapped_column(String(20), default='telegram', index=True)
     request_key: Mapped[str] = mapped_column(String(160), unique=True)
     quantity: Mapped[int] = mapped_column(Integer)
     price_units: Mapped[int] = mapped_column(BigInteger)
@@ -160,3 +162,22 @@ class Setting(Base):
     __tablename__ = 'settings'
     name: Mapped[str] = mapped_column(String(80), primary_key=True)
     value: Mapped[int] = mapped_column(BigInteger)
+
+
+class GatewayTopup(Base):
+    __tablename__ = 'gateway_topups'
+    __table_args__ = (CheckConstraint('credited_units > 0'),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    gateway_order_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    order_ref: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)
+    platform: Mapped[str] = mapped_column(String(20), default='telegram', index=True)
+    payment_method: Mapped[str] = mapped_column(String(30), default='BANK_TRANSFER')
+    currency: Mapped[str] = mapped_column(String(10), default='THB')
+    amount_satang: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    amount_units: Mapped[int] = mapped_column(BigInteger, default=0)
+    credited_units: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(24), default='pending', index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

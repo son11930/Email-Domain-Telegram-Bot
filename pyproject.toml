@@ -24,7 +24,7 @@ team-mail = "team_mail_bot.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-team_mail_bot = ["templates/*.html", "templates/**/*.html"]
+team_mail_bot = ["templates/*.html", "templates/**/*.html", "static/*", "static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

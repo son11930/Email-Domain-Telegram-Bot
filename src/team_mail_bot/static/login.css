@@ -1,0 +1,339 @@
+:root {
+  color-scheme: light;
+  --pc-sea: #0b4965;
+  --pc-deep: #0f293d;
+  --pc-muted: #385c73;
+  --pc-surface: #e4f5f7;
+  --pc-card: rgba(255, 253, 251, 0.94);
+  --pc-card-subtle: #f3fafb;
+  --pc-rim: #bfd9e4;
+  --pc-accent: #2557e8;
+  --pc-accent-hover: #1d4ed8;
+  --chrome-bg: rgba(255, 253, 251, 0.86);
+  --chrome-border: rgba(255, 255, 255, 0.92);
+  --card-shadow: 0 22px 60px rgba(7, 28, 50, 0.24);
+  --coral: #e11d48;
+}
+
+html.dark {
+  color-scheme: dark;
+  --pc-sea: #67e8f9;
+  --pc-deep: #f0f9ff;
+  --pc-muted: #a9d5ed;
+  --pc-surface: #112b46;
+  --pc-card: rgba(12, 33, 56, 0.90);
+  --pc-card-subtle: #112b46;
+  --pc-rim: rgba(125, 211, 252, 0.26);
+  --pc-accent: #60a5fa;
+  --pc-accent-hover: #3b82f6;
+  --chrome-bg: rgba(10, 30, 54, 0.84);
+  --chrome-border: rgba(103, 232, 249, 0.28);
+  --card-shadow: 0 26px 70px rgba(0, 6, 16, 0.62);
+  --coral: #fb7185;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-old(root) { z-index: 1; }
+::view-transition-new(root) { z-index: 9999; }
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  background: #071c32;
+  color: var(--pc-deep);
+  font-family: "Noto Sans Thai", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--pc-accent);
+  outline-offset: 2px;
+}
+
+#ocean-canvas,
+#fx-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+#ocean-canvas { z-index: 0; }
+#fx-canvas { z-index: 1; pointer-events: none; }
+
+.vignette {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: radial-gradient(circle at 50% 45%, transparent 50%, rgba(7, 28, 50, 0.35) 100%);
+  transition: background 0.6s ease;
+}
+body.is-error .vignette {
+  background: radial-gradient(circle at 50% 45%, transparent 38%, rgba(136, 19, 55, 0.45) 100%);
+}
+
+.top-actions {
+  position: fixed;
+  top: 16px;
+  left: 16px;
+  right: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
+.brand-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: var(--chrome-bg);
+  border: 1.5px solid var(--chrome-border);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--pc-deep);
+  font-family: "Kodchasan", "Noto Sans Thai", sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  box-shadow: 0 8px 24px rgba(7, 28, 50, 0.16);
+}
+
+.icon-btn {
+  pointer-events: auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1.5px solid var(--chrome-border);
+  background: var(--chrome-bg);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--pc-deep);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(7, 28, 50, 0.16);
+  transition: transform 0.16s ease, border-color 0.2s ease;
+}
+.icon-btn:hover {
+  border-color: var(--pc-accent);
+  transform: translateY(-1px);
+}
+.icon-btn:active {
+  transform: scale(0.94);
+}
+
+.stage {
+  position: relative;
+  z-index: 5;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  perspective: 1400px;
+  pointer-events: none;
+}
+
+.login-card {
+  position: relative;
+  width: 100%;
+  max-width: 420px;
+  border-radius: 26px;
+  padding: 30px 28px 24px;
+  background: var(--pc-card);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1.5px solid var(--pc-rim);
+  border-top: 3px solid var(--pc-accent);
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+  pointer-events: auto;
+  transform-style: preserve-3d;
+  will-change: transform;
+  transition: border-color 0.25s ease, box-shadow 0.3s ease;
+}
+
+.login-card.has-focus {
+  border-color: var(--pc-accent);
+}
+
+body.is-error .login-card {
+  border-color: var(--coral);
+  animation: cardShake 0.42s cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+@keyframes cardShake {
+  0%, 100% { margin-left: 0; }
+  20% { margin-left: -10px; }
+  40% { margin-left: 9px; }
+  60% { margin-left: -6px; }
+  80% { margin-left: 5px; }
+}
+
+.card-glare {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+  background: radial-gradient(
+    280px circle at var(--gx, 50%) var(--gy, 50%),
+    rgba(37, 87, 232, 0.08),
+    transparent 72%
+  );
+}
+.login-card:hover .card-glare {
+  opacity: 1;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 22px;
+}
+.app-mark {
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: var(--pc-surface);
+  border: 1.5px solid var(--pc-rim);
+  flex-shrink: 0;
+}
+.card-title {
+  font-family: "Kodchasan", "Noto Sans Thai", sans-serif;
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--pc-deep);
+  line-height: 1.25;
+}
+.card-sub {
+  font-size: 13px;
+  color: var(--pc-muted);
+  margin-top: 2px;
+}
+
+.field {
+  margin-bottom: 16px;
+}
+.field label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--pc-sea);
+  margin-bottom: 6px;
+}
+.input-wrap {
+  position: relative;
+}
+.field input {
+  width: 100%;
+  padding: 12px 15px;
+  border-radius: 14px;
+  border: 1.5px solid var(--pc-rim);
+  background: var(--pc-card-subtle);
+  color: var(--pc-deep);
+  font-family: inherit;
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+.field input::placeholder {
+  color: var(--pc-muted);
+  opacity: 0.6;
+}
+.field input:focus {
+  border-color: var(--pc-accent);
+  background: var(--pc-card);
+  box-shadow: 0 0 0 3px rgba(37, 87, 232, 0.14);
+}
+
+.toggle-pw {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: var(--pc-surface);
+  border: 1px solid var(--pc-rim);
+  color: var(--pc-sea);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+.toggle-pw:hover {
+  border-color: var(--pc-accent);
+  color: var(--pc-accent);
+}
+
+.btn-primary {
+  width: 100%;
+  min-height: 46px;
+  margin-top: 6px;
+  padding: 12px 20px;
+  border: none;
+  border-radius: 999px;
+  font-family: "Kodchasan", "Noto Sans Thai", sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+  cursor: pointer;
+  background: var(--pc-accent);
+  transition: background 0.18s ease, transform 0.14s ease;
+}
+.btn-primary:hover {
+  background: var(--pc-accent-hover);
+  transform: translateY(-1px);
+}
+.btn-primary:active {
+  transform: scale(0.97);
+}
+
+.error-msg {
+  min-height: 18px;
+  margin-top: 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--coral);
+  text-align: center;
+}
+
+.card-foot {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--pc-rim);
+  text-align: center;
+  font-size: 12px;
+  color: var(--pc-muted);
+  line-height: 1.5;
+}
+
+@media (max-width: 480px) {
+  .login-card { padding: 26px 20px 22px; border-radius: 22px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .login-card { transition: none; }
+}

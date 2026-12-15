@@ -5,22 +5,26 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_UP, Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
 from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .core import DomainError
+from .core import UNITS as CORE_UNITS
+from .core import DomainError, bank_satang_to_units
+from .payment_gateway import PaymentGatewayClient, PaymentGatewayError
 
 UNITS = 100_000_000
 THAI_TIME = ZoneInfo('Asia/Bangkok')
@@ -161,13 +165,17 @@ def management_fields(values):
     return fields
 
 
-def create_app(service, settings, auth_client=None):
+def create_app(service, settings, auth_client=None, gateway=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.state.sessions = {}
     app.state.limits = {}
     limits_lock = Lock()
     auth = auth_client or SupabaseAuth(settings)
+    app.state.gateway = gateway
+    static_dir = Path(__file__).parent / 'static'
+    if static_dir.is_dir():
+        app.mount('/static', StaticFiles(directory=str(static_dir)), name='static')
     templates = Jinja2Templates(directory=str(Path(__file__).parent / 'templates'))
     templates.env.filters['credits'] = lambda n: format(Decimal(n or 0) / UNITS, 'f')
     templates.env.filters['baht'] = lambda satang: format(Decimal(satang or 0) / 100, '.2f')
@@ -208,11 +216,12 @@ def create_app(service, settings, auth_client=None):
             if count >= maximum:
                 raise HTTPException(429, 'ทำรายการถี่เกินไป กรุณารอสักครู่')
 
-    def view(request, title, **data):
+    def view(request, title, template='admin.html', active_nav='', **data):
         current = session(request, required=False)
-        return templates.TemplateResponse(request=request, name='admin.html', context={
+        return templates.TemplateResponse(request=request, name=template, context={
             'title': title, 'csrf': current.csrf if current else '',
-            'authenticated': bool(current and current.subject), **data})
+            'authenticated': bool(current and current.subject),
+            'active_nav': active_nav, **data})
 
     def new_session(response, token='', subject=''):
         now = time.time()
@@ -251,22 +260,406 @@ def create_app(service, settings, auth_client=None):
         response = await call_next(request)
         response.headers.update({'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
             'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
-            'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"})
+            'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"})
         return response
 
     @app.exception_handler(HTTPException)
     async def error(request, exc):
+        if request.url.path.startswith(('/webhooks/', '/api/')):
+            return JSONResponse({'ok': False, 'error': exc.detail}, status_code=exc.status_code)
         if exc.status_code == 401 and request.method == 'GET' and request.url.path != '/login':
             return RedirectResponse('/login', status_code=303)
-        response = view(request, 'ทำรายการไม่สำเร็จ', error=exc.detail)
+        if request.url.path == '/login' and exc.status_code == 401:
+            response = view(request, 'เข้าสู่ระบบ', template='login.html', error=exc.detail)
+        else:
+            response = view(request, 'ทำรายการไม่สำเร็จ', error=exc.detail)
         response.status_code = exc.status_code
         return response
 
+    @app.post('/webhooks/payment-paid')
+    async def payment_paid_webhook(request: Request):
+        expected_secret = str(getattr(settings, 'payment_gateway_webhook_secret', '') or '')
+        provided_secret = request.headers.get('X-Webhook-Secret', '')
+        if not expected_secret or not secrets.compare_digest(provided_secret, expected_secret):
+            raise HTTPException(401, 'Invalid webhook secret')
+        try:
+            body = json.loads((await request.body()).decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, 'Invalid JSON payload') from None
+        if not isinstance(body, dict) or body.get('event') != 'order.paid':
+            return JSONResponse({'ok': True, 'ignored': True})
+        order = body.get('order')
+        if not isinstance(order, dict) or not order.get('id'):
+            raise HTTPException(400, 'Missing order.id')
+        paid_at = None
+        raw_paid = order.get('paid_at')
+        if isinstance(raw_paid, str) and raw_paid.strip():
+            try:
+                parsed = datetime.fromisoformat(raw_paid.replace('Z', '+00:00'))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                paid_at = parsed.astimezone(UTC)
+            except ValueError:
+                paid_at = None
+        result = await asyncio.to_thread(
+            service.complete_gateway_topup,
+            str(order['id']),
+            paid_at=paid_at,
+            order_ref=order.get('order_ref'),
+        )
+        return JSONResponse({'ok': True, 'result': result})
+
     @app.exception_handler(DomainError)
     async def domain_error(request, exc):
+        if request.url.path.startswith(('/webhooks/', '/api/')):
+            return JSONResponse({'ok': False, 'error': str(exc)}, status_code=400)
         response = view(request, 'ทำรายการไม่สำเร็จ', error='ข้อมูลไม่ถูกต้อง ยอดเปลี่ยน หรือสถานะรายการเปลี่ยนแล้ว กรุณาตรวจสอบอีกครั้ง')
         response.status_code = 400
         return response
+
+    def require_store_api_key(request: Request) -> None:
+        expected = str(getattr(settings, 'store_api_key', '') or '')
+        provided = request.headers.get('X-Store-API-Key', '')
+        if not expected or not secrets.compare_digest(provided, expected):
+            raise HTTPException(401, 'Invalid store API key')
+
+    def get_gateway():
+        if app.state.gateway is not None:
+            return app.state.gateway
+        if getattr(settings, 'payment_gateway_configured', False):
+            app.state.gateway = PaymentGatewayClient(
+                settings.payment_gateway_url,
+                settings.payment_gateway_api_key,
+                source=getattr(settings, 'payment_gateway_source', 'TEAM_MAIL'),
+                callback_url=getattr(settings, 'payment_gateway_callback_url', ''),
+            )
+            return app.state.gateway
+        raise HTTPException(503, 'Payment gateway is not configured')
+
+    @app.get('/api/v1/store/catalog')
+    async def store_catalog(request: Request):
+        require_store_api_key(request)
+        price_units = await asyncio.to_thread(service.get_price)
+        available_emails = await asyncio.to_thread(service.get_stock)
+        rate_satang = await asyncio.to_thread(service.get_bank_rate_satang)
+        return JSONResponse({
+            'ok': True,
+            'price_units': price_units,
+            'available_emails': available_emails,
+            'bank_rate_satang': rate_satang,
+        })
+
+    @app.post('/api/v1/store/users/sync')
+    async def store_sync_user(request: Request):
+        require_store_api_key(request)
+        try:
+            body = json.loads((await request.body()).decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, 'Invalid JSON payload') from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, 'Invalid JSON object')
+        try:
+            user_id = int(body.get('user_id', 0))
+        except (ValueError, TypeError):
+            raise HTTPException(400, 'Invalid user_id') from None
+        name = str(body.get('name', '') or '')[:256]
+        user = await asyncio.to_thread(service.ensure_user, user_id, name, platform='web')
+        return JSONResponse({'ok': True, 'user': user})
+
+    @app.get('/api/v1/store/users/{user_id}')
+    async def store_get_user(request: Request, user_id: int):
+        require_store_api_key(request)
+        user = await asyncio.to_thread(service.get_user, user_id)
+        history = await asyncio.to_thread(service.history, user_id)
+        return JSONResponse({'ok': True, 'user': user, 'history': history})
+
+    @app.post('/api/v1/store/orders')
+    async def store_create_order(request: Request):
+        require_store_api_key(request)
+        try:
+            body = json.loads((await request.body()).decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, 'Invalid JSON payload') from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, 'Invalid JSON object')
+        try:
+            user_id = int(body.get('user_id', 0))
+            quantity = int(body.get('quantity', 0))
+        except (ValueError, TypeError):
+            raise HTTPException(400, 'Invalid user_id or quantity') from None
+        req_key = str(body.get('request_key', '') or '').strip()
+        expected_price = body.get('expected_price_units')
+        if expected_price is not None:
+            try:
+                expected_price = int(expected_price)
+            except (ValueError, TypeError):
+                raise HTTPException(400, 'Invalid expected_price_units') from None
+        order = await asyncio.to_thread(
+            service.purchase,
+            user_id,
+            quantity,
+            req_key,
+            expected_price_units=expected_price,
+            include_emails=True,
+            platform='web',
+        )
+        return JSONResponse({'ok': True, 'order': order}, status_code=201)
+
+    @app.post('/api/v1/store/topups')
+    async def store_create_topup(request: Request):
+        require_store_api_key(request)
+        gw = get_gateway()
+        try:
+            body = json.loads((await request.body()).decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, 'Invalid JSON payload') from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, 'Invalid JSON object')
+        try:
+            user_id = int(body.get('user_id', 0))
+        except (ValueError, TypeError):
+            raise HTTPException(400, 'Invalid user_id') from None
+        method = str(body.get('payment_method', 'BANK_TRANSFER')).upper()
+        if method not in ('BANK_TRANSFER', 'USDT_BEP20'):
+            raise HTTPException(400, 'Unsupported payment_method')
+        await asyncio.to_thread(service.ensure_user, user_id, str(body.get('name', '') or '')[:256], platform='web')
+        order_ref = f'WEB-{user_id}-{secrets.token_hex(4).upper()}'
+        desc = str(body.get('description', f'Web topup {user_id}') or '')[:200]
+        try:
+            if method == 'BANK_TRANSFER':
+                amount_baht = Decimal(str(body.get('amount_baht', 0)))
+                if not amount_baht.is_finite() or not 1 <= amount_baht <= 100_000:
+                    raise HTTPException(400, 'amount_baht must be between 1 and 100000')
+                gw_order = await asyncio.to_thread(
+                    gw.create_order,
+                    user_id=user_id,
+                    payment_method='BANK_TRANSFER',
+                    amount_baht=float(amount_baht),
+                    description=desc,
+                    order_ref=order_ref,
+                )
+                unique_str = str(gw_order.get('uniqueAmountBaht') or gw_order.get('baseAmountBaht') or amount_baht)
+                unique_satang = int((Decimal(unique_str) * 100).to_integral_value())
+                rate_satang = await asyncio.to_thread(service.get_bank_rate_satang)
+                credited_units = bank_satang_to_units(unique_satang, rate_satang)
+                currency, amount_units = 'THB', 0
+            else:
+                amount_usdt = Decimal(str(body.get('amount_usdt', 0)))
+                if not amount_usdt.is_finite() or not 1 <= amount_usdt <= 10_000:
+                    raise HTTPException(400, 'amount_usdt must be between 1 and 10000')
+                gw_order = await asyncio.to_thread(
+                    gw.create_order,
+                    user_id=user_id,
+                    payment_method='USDT_BEP20',
+                    amount_usdt=float(amount_usdt),
+                    description=desc,
+                    order_ref=order_ref,
+                )
+                unique_str = str(gw_order.get('uniqueAmountUsdt') or amount_usdt)
+                unique_satang = None
+                amount_units = int((Decimal(unique_str) * CORE_UNITS).to_integral_value())
+                credited_units = amount_units
+                currency = 'USDT'
+        except (InvalidOperation, ValueError, TypeError):
+            raise HTTPException(400, 'Invalid topup amount') from None
+        except PaymentGatewayError as exc:
+            raise HTTPException(502, str(exc)) from None
+
+        raw_exp = str(gw_order.get('expires_at') or '')
+        try:
+            expires_at = datetime.fromisoformat(raw_exp.replace('Z', '+00:00'))
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+        except ValueError:
+            expires_at = datetime.now(UTC) + timedelta(minutes=15)
+
+        topup = await asyncio.to_thread(
+            service.create_gateway_topup,
+            user_id,
+            gateway_order_id=str(gw_order['id']),
+            order_ref=str(gw_order.get('order_ref') or order_ref),
+            payment_method=method,
+            currency=currency,
+            amount_satang=unique_satang,
+            amount_units=amount_units,
+            credited_units=credited_units,
+            expires_at=expires_at,
+            platform='web',
+        )
+        return JSONResponse({'ok': True, 'topup': topup, 'gateway_order': gw_order}, status_code=201)
+
+    @app.get('/api/v1/store/topups/{gateway_order_id}/status')
+    async def store_topup_status(request: Request, gateway_order_id: str):
+        require_store_api_key(request)
+        gw = get_gateway()
+        try:
+            gw_order = await asyncio.to_thread(gw.get_order_status, gateway_order_id)
+        except PaymentGatewayError as exc:
+            raise HTTPException(502, str(exc)) from None
+        status = str(gw_order.get('status', '')).upper()
+        result = None
+        if status == 'PAID':
+            paid_at = None
+            raw_paid = gw_order.get('paid_at')
+            if isinstance(raw_paid, str) and raw_paid.strip():
+                try:
+                    paid_at = datetime.fromisoformat(raw_paid.replace('Z', '+00:00'))
+                    if paid_at.tzinfo is None:
+                        paid_at = paid_at.replace(tzinfo=UTC)
+                except ValueError:
+                    paid_at = None
+            result = await asyncio.to_thread(
+                service.complete_gateway_topup,
+                gateway_order_id,
+                paid_at=paid_at,
+                order_ref=gw_order.get('order_ref'),
+            )
+        elif status in ('EXPIRED', 'CANCELLED'):
+            result = await asyncio.to_thread(service.mark_gateway_topup_status, gateway_order_id, status.lower())
+        return JSONResponse({'ok': True, 'status': status, 'gateway_order': gw_order, 'result': result})
+
+    @app.post('/api/v1/store/guest-checkout')
+    async def store_guest_checkout(request: Request):
+        require_store_api_key(request)
+        gw = get_gateway()
+        try:
+            body = json.loads((await request.body()).decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, 'Invalid JSON payload') from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, 'Invalid JSON object')
+        try:
+            quantity = int(body.get('quantity', 0))
+        except (ValueError, TypeError):
+            raise HTTPException(400, 'Invalid quantity') from None
+        max_qty = int(getattr(settings, 'max_order_quantity', 1000) or 1000)
+        if not 1 <= quantity <= max_qty:
+            raise HTTPException(400, f'Quantity must be between 1 and {max_qty}')
+        method = str(body.get('payment_method', 'BANK_TRANSFER')).upper()
+        if method not in ('BANK_TRANSFER', 'USDT_BEP20'):
+            raise HTTPException(400, 'Unsupported payment_method')
+        stock = await asyncio.to_thread(service.get_stock)
+        if stock < quantity:
+            raise HTTPException(400, 'Not enough emails available')
+
+        price_units = await asyncio.to_thread(service.get_price)
+        total_units = quantity * price_units
+        guest_user_id = 8_000_000_000_000_000_000 + secrets.randbelow(1_000_000_000_000_000)
+        customer_name = str(body.get('customer_name', 'Web Guest') or 'Web Guest')[:256]
+        await asyncio.to_thread(service.ensure_user, guest_user_id, customer_name, platform='web')
+        order_ref = f'GUEST-{quantity}-{secrets.token_hex(4).upper()}'
+
+        try:
+            if method == 'BANK_TRANSFER':
+                rate_satang = await asyncio.to_thread(service.get_bank_rate_satang)
+                exact_baht = (Decimal(total_units) * Decimal(rate_satang)) / (Decimal(CORE_UNITS) * Decimal(100))
+                amount_baht = max(1, int(exact_baht.to_integral_value(rounding=ROUND_UP)))
+                gw_order = await asyncio.to_thread(
+                    gw.create_order,
+                    user_id=guest_user_id,
+                    payment_method='BANK_TRANSFER',
+                    amount_baht=amount_baht,
+                    description=f'Guest {quantity} emails',
+                    order_ref=order_ref,
+                )
+                unique_str = str(gw_order.get('uniqueAmountBaht') or gw_order.get('baseAmountBaht') or amount_baht)
+                unique_satang = int((Decimal(unique_str) * 100).to_integral_value())
+                currency, amount_units = 'THB', 0
+            else:
+                exact_usdt = (Decimal(total_units) / Decimal(CORE_UNITS)).quantize(Decimal('0.01'), rounding=ROUND_UP)
+                amount_usdt = float(max(Decimal('0.10'), exact_usdt))
+                gw_order = await asyncio.to_thread(
+                    gw.create_order,
+                    user_id=guest_user_id,
+                    payment_method='USDT_BEP20',
+                    amount_usdt=amount_usdt,
+                    description=f'Guest {quantity} emails',
+                    order_ref=order_ref,
+                )
+                unique_str = str(gw_order.get('uniqueAmountUsdt') or amount_usdt)
+                unique_satang = None
+                amount_units = int((Decimal(unique_str) * CORE_UNITS).to_integral_value())
+                currency = 'USDT'
+        except PaymentGatewayError as exc:
+            raise HTTPException(502, str(exc)) from None
+
+        raw_exp = str(gw_order.get('expires_at') or '')
+        try:
+            expires_at = datetime.fromisoformat(raw_exp.replace('Z', '+00:00'))
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+        except ValueError:
+            expires_at = datetime.now(UTC) + timedelta(minutes=15)
+
+        await asyncio.to_thread(
+            service.create_gateway_topup,
+            guest_user_id,
+            gateway_order_id=str(gw_order['id']),
+            order_ref=str(gw_order.get('order_ref') or order_ref),
+            payment_method=method,
+            currency=currency,
+            amount_satang=unique_satang,
+            amount_units=amount_units,
+            credited_units=total_units,
+            expires_at=expires_at,
+            platform='web',
+        )
+        return JSONResponse({
+            'ok': True,
+            'gateway_order_id': str(gw_order['id']),
+            'order_ref': str(gw_order.get('order_ref') or order_ref),
+            'quantity': quantity,
+            'total_units': total_units,
+            'status': 'PENDING',
+            'payment': gw_order,
+        }, status_code=201)
+
+    @app.get('/api/v1/store/guest-checkout/{gateway_order_id}')
+    async def store_guest_checkout_status(request: Request, gateway_order_id: str):
+        require_store_api_key(request)
+        gw = get_gateway()
+        topup = await asyncio.to_thread(service.get_gateway_topup, gateway_order_id)
+        match = re.match(r'^GUEST-(\d+)-[A-F0-9]+$', str(topup.get('order_ref', '')))
+        if not match:
+            raise HTTPException(400, 'Not a guest checkout order')
+        quantity = int(match.group(1))
+        try:
+            gw_order = await asyncio.to_thread(gw.get_order_status, gateway_order_id)
+        except PaymentGatewayError as exc:
+            raise HTTPException(502, str(exc)) from None
+        status = str(gw_order.get('status', '')).upper()
+        if status == 'PENDING':
+            return JSONResponse({'ok': True, 'status': 'PENDING', 'quantity': quantity})
+        if status in ('EXPIRED', 'CANCELLED'):
+            await asyncio.to_thread(service.mark_gateway_topup_status, gateway_order_id, status.lower())
+            return JSONResponse({'ok': True, 'status': status, 'quantity': quantity})
+        if status != 'PAID':
+            return JSONResponse({'ok': True, 'status': status, 'quantity': quantity})
+
+        paid_at = None
+        raw_paid = gw_order.get('paid_at')
+        if isinstance(raw_paid, str) and raw_paid.strip():
+            try:
+                paid_at = datetime.fromisoformat(raw_paid.replace('Z', '+00:00'))
+                if paid_at.tzinfo is None:
+                    paid_at = paid_at.replace(tzinfo=UTC)
+            except ValueError:
+                paid_at = None
+        await asyncio.to_thread(
+            service.complete_gateway_topup,
+            gateway_order_id,
+            paid_at=paid_at,
+            order_ref=gw_order.get('order_ref'),
+        )
+        order = await asyncio.to_thread(
+            service.purchase,
+            topup['user_id'],
+            quantity,
+            f'guest:{gateway_order_id}',
+            include_emails=True,
+            platform='web',
+        )
+        return JSONResponse({'ok': True, 'status': 'PAID', 'quantity': quantity, 'order': order})
 
     @app.get('/login')
     def login_page(request: Request):
@@ -275,13 +668,13 @@ def create_app(service, settings, auth_client=None):
         if existing and existing.subject:
             session(request)
             return RedirectResponse('/', status_code=303)
-        response = view(request, 'เข้าสู่ระบบ', login=True)
+        response = view(request, 'เข้าสู่ระบบ', template='login.html')
         if existing:
             return response
         current = new_session(response)
         # Render again with the CSRF belonging to the newly issued anonymous session.
-        rendered = templates.TemplateResponse(request=request, name='admin.html', context={
-            'title': 'เข้าสู่ระบบ', 'csrf': current.csrf, 'login': True, 'authenticated': False})
+        rendered = templates.TemplateResponse(request=request, name='login.html', context={
+            'title': 'เข้าสู่ระบบ', 'csrf': current.csrf, 'authenticated': False})
         rendered.headers['set-cookie'] = response.headers['set-cookie']
         return rendered
 
@@ -311,7 +704,88 @@ def create_app(service, settings, auth_client=None):
     @app.get('/')
     def dashboard(request: Request):
         session(request)
-        return view(request, 'ภาพรวม', summary=service.summary())
+        summary = service.summary()
+        orders_list, topups_list = [], []
+        try:
+            raw_orders = service.list_orders()
+            if isinstance(raw_orders, list):
+                orders_list = [row for row in raw_orders if isinstance(row, dict) and 'quantity' in row]
+        except Exception:  # noqa: BLE001 - optional dashboard feed
+            orders_list = []
+        try:
+            raw_topups = service.list_topups()
+            if isinstance(raw_topups, list):
+                topups_list = [row for row in raw_topups if isinstance(row, dict) and 'provider' in row]
+        except Exception:  # noqa: BLE001 - optional dashboard feed
+            topups_list = []
+
+        charts = {}
+        try:
+            avail = len(service.list_emails(status='available'))
+            alloc = len(service.list_emails(status='allocated'))
+            deleted = len(service.list_emails(status='deleted'))
+            inv_total = avail + alloc + deleted
+            if inv_total > 0 and isinstance(summary, dict) and 'users' in summary:
+                circ = 263.89
+                seg_avail = round(avail / inv_total * circ, 2)
+                seg_alloc = round(alloc / inv_total * circ, 2)
+                seg_del = round(deleted / inv_total * circ, 2)
+                charts['inventory'] = {
+                    'available': avail, 'allocated': alloc, 'deleted': deleted, 'total': inv_total,
+                    'seg_avail': seg_avail, 'seg_alloc': seg_alloc, 'seg_del': seg_del,
+                    'off_alloc': round(-seg_avail, 2), 'off_del': round(-(seg_avail + seg_alloc), 2),
+                }
+        except Exception:  # noqa: BLE001 - optional chart data
+            pass
+
+        if isinstance(summary, dict) and ('total_topup_units' in summary or 'total_sales_units' in summary):
+            topup_u = int(summary.get('total_topup_units', 0) or 0)
+            sales_u = int(summary.get('total_sales_units', 0) or 0)
+            max_u = max(topup_u, sales_u, 1)
+            bank_cnt = sum(1 for t in topups_list if t.get('provider') == 'ธนาคาร')
+            binance_cnt = sum(1 for t in topups_list if t.get('provider') == 'Binance')
+            prov_max = max(bank_cnt, binance_cnt, 1)
+            charts['credit_flow'] = {
+                'topup_units': topup_u,
+                'sales_units': sales_u,
+                'topup_pct': round(topup_u / max_u * 100) if topup_u else 0,
+                'sales_pct': round(sales_u / max_u * 100) if sales_u else 0,
+                'bank_count': bank_cnt,
+                'binance_count': binance_cnt,
+                'bank_pct': round(bank_cnt / prov_max * 100) if bank_cnt else 0,
+                'binance_pct': round(binance_cnt / prov_max * 100) if binance_cnt else 0,
+            }
+
+        if orders_list:
+            today_th = datetime.now(THAI_TIME).date()
+            day_buckets = {today_th - timedelta(days=i): 0 for i in range(6, -1, -1)}
+            for order in orders_list:
+                if order.get('status') == 'refunded':
+                    continue
+                created = order.get('created_at')
+                if not created:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(created))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=UTC)
+                    d_th = dt.astimezone(THAI_TIME).date()
+                    if d_th in day_buckets:
+                        day_buckets[d_th] += int(order.get('quantity', 0) or 0)
+                except (ValueError, TypeError, OverflowError):
+                    continue
+            max_qty = max(day_buckets.values(), default=0) or 1
+            charts['daily_orders'] = [
+                {
+                    'label': d.strftime('%d/%m'),
+                    'qty': q,
+                    'pct': max(4, round(q / max_qty * 100)) if q else 4,
+                }
+                for d, q in day_buckets.items()
+            ]
+
+        return view(request, 'ภาพรวม', active_nav='dashboard', summary=summary,
+                    recent_orders=orders_list[:5], recent_topups=topups_list[:5], charts=charts)
 
     @app.get('/reports')
     def reports(request: Request, period: str = 'today', start_date: str = '', end_date: str = ''):
@@ -341,13 +815,18 @@ def create_app(service, settings, auth_client=None):
             else:
                 raise HTTPException(400, 'กรุณาเลือกช่วงเวลาที่ถูกต้อง')
             report = service.sales_report(start, end)
-        return view(request, 'รายงานยอดตามช่วงเวลา', report=report, period=period,
+        return view(request, 'รายงานยอดตามช่วงเวลา', active_nav='reports', report=report, period=period,
                     start_date=start.isoformat() if start else '', end_date=end.isoformat() if end else '')
 
     @app.get('/users')
-    def users(request: Request, q: str = ''):
+    def users(request: Request, q: str = '', platform: str = 'all'):
         session(request)
-        return view(request, 'ผู้ใช้และเครดิต', users=service.list_users(query=q[:100]), q=q[:100])
+        if platform not in ('all', 'telegram', 'discord', 'web'):
+            raise HTTPException(400, 'แพลตฟอร์มไม่ถูกต้อง')
+        items = (service.list_users(query=q[:100], platform=platform)
+                 if platform in ('telegram', 'discord', 'web')
+                 else service.list_users(query=q[:100]))
+        return view(request, 'ผู้ใช้และเครดิต', active_nav='users', users=items, q=q[:100], platform=platform)
 
     @app.post('/credit/preview')
     async def credit_preview(request: Request):
@@ -388,7 +867,7 @@ def create_app(service, settings, auth_client=None):
         session(request)
         if status not in ('available', 'allocated', 'deleted'):
             raise HTTPException(400, 'สถานะไม่ถูกต้อง')
-        return view(request, 'คลังอีเมล', inventory=service.list_emails(status=status, query=q[:100]), status=status, q=q[:100])
+        return view(request, 'คลังอีเมล', active_nav='inventory', inventory=service.list_emails(status=status, query=q[:100]), status=status, q=q[:100])
 
     @app.post('/inventory/preview')
     async def import_preview(request: Request):
@@ -471,20 +950,25 @@ def create_app(service, settings, auth_client=None):
         return view(request, 'ลบอีเมลเรียบร้อย', bulk_result=result)
 
     @app.get('/orders')
-    def orders(request: Request):
+    def orders(request: Request, platform: str = 'all'):
         session(request)
-        return view(request, 'คำสั่งซื้อ', records=service.list_orders())
+        if platform not in ('all', 'telegram', 'discord', 'web'):
+            raise HTTPException(400, 'แพลตฟอร์มไม่ถูกต้อง')
+        items = (service.list_orders(platform=platform)
+                 if platform in ('telegram', 'discord', 'web')
+                 else service.list_orders())
+        return view(request, 'คำสั่งซื้อ', active_nav='orders', records=items, platform=platform, orders_page=True)
 
     @app.get('/topups')
     def topups(request: Request):
         session(request)
         service.expire_topups()
-        return view(request, 'รายการเติมเงิน', records=service.list_topups())
+        return view(request, 'รายการเติมเงิน', active_nav='topups', records=service.list_topups())
 
     @app.get('/audit')
     def audit(request: Request):
         session(request)
-        return view(request, 'ประวัติแอดมิน', records=service.list_audit())
+        return view(request, 'ประวัติแอดมิน', active_nav='audit', records=service.list_audit())
 
     @app.get('/users/{user_id}/history')
     def history(request: Request, user_id: int):
@@ -493,12 +977,12 @@ def create_app(service, settings, auth_client=None):
         groups = [('คำสั่งซื้อ', records.get('orders', [])),
                   ('ประวัติเครดิต', records.get('ledger', [])),
                   ('ประวัติเติมเงิน', records.get('topups', []))]
-        return view(request, 'ประวัติผู้ใช้ ' + str(user_id), history_groups=groups)
+        return view(request, 'ประวัติผู้ใช้ ' + str(user_id), active_nav='users', history_groups=groups)
 
     @app.get('/settings')
     def settings_page(request: Request):
         session(request)
-        return view(request, 'จัดการรายการและราคา', settings_page=True, price=service.get_price(),
+        return view(request, 'จัดการรายการและราคา', active_nav='settings', settings_page=True, price=service.get_price(),
             bank_rate_satang=service.get_bank_rate_satang(), payments=service.list_payments())
 
     @app.post('/manage/preview')

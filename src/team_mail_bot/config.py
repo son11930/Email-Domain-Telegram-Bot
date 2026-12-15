@@ -42,6 +42,12 @@ class Settings:
     bank_account_number: str = field(default="", repr=False)
     slipok_api_key: str = field(default="", repr=False)
     slipok_branch_id: str = field(default="", repr=False)
+    payment_gateway_url: str = ""
+    payment_gateway_api_key: str = field(default="", repr=False)
+    payment_gateway_source: str = "TEAM_MAIL"
+    payment_gateway_callback_url: str = ""
+    payment_gateway_webhook_secret: str = field(default="", repr=False)
+    store_api_key: str = field(default="", repr=False)
     supabase_url: str = ""
     supabase_publishable_key: str = field(default="", repr=False)
     web_admin_subjects: frozenset[str] = frozenset()
@@ -63,6 +69,14 @@ class Settings:
     def slipok_configured(self) -> bool:
         return bool(self.slipok_api_key and self.slipok_branch_id
                     and self.bank_account_name and self.bank_account_number)
+
+    @property
+    def binance_configured(self) -> bool:
+        return bool(self.binance_api_key and self.binance_api_secret and self.binance_receiver_id)
+
+    @property
+    def payment_gateway_configured(self) -> bool:
+        return bool(self.payment_gateway_url and self.payment_gateway_api_key)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -89,6 +103,13 @@ class Settings:
         binance_url = env.get("BINANCE_BASE_URL", "https://api.binance.com").rstrip("/")
         if binance_url not in {"https://api.binance.com"}:
             raise ValueError("BINANCE_BASE_URL must be the official API origin")
+        gateway_url = env.get("PAYMENT_GATEWAY_URL", "").strip().rstrip("/")
+        if gateway_url:
+            gw_parsed = urlparse(gateway_url)
+            if gw_parsed.scheme != "https" and not (
+                gw_parsed.scheme == "http" and gw_parsed.hostname in {"localhost", "127.0.0.1"}
+            ):
+                raise ValueError("PAYMENT_GATEWAY_URL requires HTTPS or localhost HTTP")
         return cls(
             database_url=env.get("DATABASE_URL", ""),
             telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", ""),
@@ -102,6 +123,12 @@ class Settings:
             bank_account_number=env.get("BANK_ACCOUNT_NUMBER", ""),
             slipok_api_key=env.get("SLIPOK_API_KEY", ""),
             slipok_branch_id=env.get("SLIPOK_BRANCH_ID", ""),
+            payment_gateway_url=gateway_url,
+            payment_gateway_api_key=env.get("PAYMENT_GATEWAY_API_KEY", ""),
+            payment_gateway_source=env.get("PAYMENT_GATEWAY_SOURCE", "TEAM_MAIL").strip() or "TEAM_MAIL",
+            payment_gateway_callback_url=env.get("PAYMENT_GATEWAY_CALLBACK_URL", "").strip(),
+            payment_gateway_webhook_secret=env.get("PAYMENT_GATEWAY_WEBHOOK_SECRET", ""),
+            store_api_key=env.get("STORE_API_KEY", ""),
             supabase_url=env.get("SUPABASE_URL", "").rstrip("/"),
             supabase_publishable_key=env.get("SUPABASE_PUBLISHABLE_KEY", ""),
             web_admin_subjects=frozenset(v.strip() for v in env.get("WEB_ADMIN_SUBJECTS", "").split(",") if v.strip()),
@@ -124,9 +151,9 @@ class Settings:
             raise ValueError("DATABASE_URL must use external PostgreSQL")
         required = {
             "bot": (self.telegram_bot_token, self.owner_id),
-            "worker": (self.telegram_bot_token, self.binance_api_key, self.binance_api_secret,
-                       self.binance_receiver_id, self.discord_order_webhook_url,
-                       self.discord_topup_webhook_url),
+            "worker": (self.telegram_bot_token, self.discord_order_webhook_url,
+                       self.discord_topup_webhook_url,
+                       self.binance_configured or self.payment_gateway_configured),
             "web": (self.supabase_url, self.supabase_publishable_key,
                     self.web_admin_subjects, self.session_secret),
         }

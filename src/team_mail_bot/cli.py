@@ -27,13 +27,23 @@ def build_service(settings):
 async def run_bot(settings, service):
     from aiogram import Bot, Dispatcher
 
+    from .payment_gateway import PaymentGatewayClient
     from .slipok import SlipOKClient
     from .telegram_bot import create_router
     bot = Bot(settings.telegram_bot_token)
     slipok = (SlipOKClient(settings.slipok_api_key, settings.slipok_branch_id)
               if settings.slipok_configured else None)
+    gateway = (PaymentGatewayClient(
+        settings.payment_gateway_url, settings.payment_gateway_api_key,
+        source=settings.payment_gateway_source, callback_url=settings.payment_gateway_callback_url)
+        if settings.payment_gateway_configured else None)
     dispatcher = Dispatcher()
-    router = create_router(service, settings, slipok) if slipok else create_router(service, settings)
+    if gateway is not None:
+        router = create_router(service, settings, slipok, gateway=gateway)
+    elif slipok is not None:
+        router = create_router(service, settings, slipok)
+    else:
+        router = create_router(service, settings)
     dispatcher.include_router(router)
     try:
         await dispatcher.start_polling(bot, close_bot_session=False)
@@ -41,17 +51,29 @@ async def run_bot(settings, service):
         await bot.session.close()
         if slipok is not None:
             slipok.close()
+        if gateway is not None:
+            gateway.close()
 
 
 async def run_worker(settings, service):
     from aiogram import Bot
 
+    from .payment_gateway import GatewayPaymentPoller, PaymentGatewayClient
     from .payments import BinancePayClient, PaymentPoller
     from .workers import DiscordNotifier, OutboxWorker
     bot = Bot(settings.telegram_bot_token)
-    reader = BinancePayClient(settings.binance_api_key, settings.binance_api_secret,
-                              settings.binance_receiver_id, base_url=settings.binance_base_url)
-    poller = PaymentPoller(reader, service, lookback_seconds=settings.payment_lookback_seconds)
+    use_binance = settings.binance_configured or not settings.payment_gateway_configured
+    reader = (BinancePayClient(settings.binance_api_key, settings.binance_api_secret,
+                               settings.binance_receiver_id, base_url=settings.binance_base_url)
+              if use_binance else None)
+    poller = (PaymentPoller(reader, service, lookback_seconds=settings.payment_lookback_seconds)
+              if reader is not None else None)
+    gateway_client = (PaymentGatewayClient(
+        settings.payment_gateway_url, settings.payment_gateway_api_key,
+        source=settings.payment_gateway_source, callback_url=settings.payment_gateway_callback_url)
+        if settings.payment_gateway_configured else None)
+    gateway_poller = (GatewayPaymentPoller(gateway_client, service)
+                      if gateway_client is not None else None)
     discord = DiscordNotifier(settings.discord_topup_webhook_url, settings.discord_order_webhook_url)
     deliveries = OutboxWorker(service, bot, discord)
 
@@ -61,7 +83,11 @@ async def run_worker(settings, service):
             try:
                 await asyncio.to_thread(service.expire_topups)
                 await asyncio.to_thread(service.expire_bank_topups)
-                count = await asyncio.to_thread(poller.poll_once)
+                count = 0
+                if poller is not None:
+                    count += await asyncio.to_thread(poller.poll_once)
+                if gateway_poller is not None:
+                    count += await asyncio.to_thread(gateway_poller.poll_once)
                 LOG.info('Payment reconciliation completed: %d events', count)
             except Exception as exc:  # noqa: BLE001 - isolate failures and redact provider details.
                 LOG.warning('Payment reconciliation deferred: %s', type(exc).__name__)
@@ -80,7 +106,10 @@ async def run_worker(settings, service):
         await asyncio.gather(payments_loop(), delivery_loop())
     finally:
         await bot.session.close()
-        reader.close()
+        if reader is not None:
+            reader.close()
+        if gateway_client is not None:
+            gateway_client.close()
         discord.close()
 
 
