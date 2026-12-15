@@ -138,7 +138,7 @@ def _normalize(data: dict) -> dict:
         raise SlipOKError("Slip transaction reference is missing or invalid")
     try:
         amount = _amount(data.get("amount"))
-    except ValueError:
+    except (ValueError, TypeError):
         raise SlipOKError("Slip amount is missing or invalid") from None
     timestamp = data.get("transTimestamp")
     if not isinstance(timestamp, str):

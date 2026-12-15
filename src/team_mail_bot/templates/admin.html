@@ -376,7 +376,7 @@
             <div class="section-head"><h2>รายชื่อผู้ใช้</h2></div>
             <div class="pill-tabs">
               {% for value, label in [('all','ทั้งหมด'),('telegram','Telegram'),('discord','Discord'),('web','Web')] %}
-              <a href="/users?platform={{ value }}{% if q %}&q={{ q }}{% endif %}" class="pill-tab{% if (platform or 'all') == value %} is-active{% endif %}">{{ label }}</a>
+              <a href="/users?platform={{ value }}{% if q %}&q={{ q|urlencode }}{% endif %}" class="pill-tab{% if (platform or 'all') == value %} is-active{% endif %}">{{ label }}</a>
               {% endfor %}
             </div>
             <form method="get" class="form-inline-row" style="margin-bottom:16px;">
@@ -451,7 +451,7 @@
         <section class="card">
           <div class="pill-tabs">
             {% for value, label in [('available','พร้อมขาย'),('allocated','ขายแล้ว'),('deleted','ลบแล้ว')] %}
-            <a href="/inventory?status={{ value }}{% if q %}&q={{ q }}{% endif %}" class="pill-tab{% if status == value %} is-active{% endif %}">{{ label }}</a>
+            <a href="/inventory?status={{ value }}{% if q %}&q={{ q|urlencode }}{% endif %}" class="pill-tab{% if status == value %} is-active{% endif %}">{{ label }}</a>
             {% endfor %}
           </div>
           <form method="get" class="form-inline-row">

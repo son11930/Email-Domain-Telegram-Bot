@@ -5,6 +5,7 @@ complete or raises; a saturated millisecond cannot be paginated by this API.
 """
 import hashlib
 import hmac
+import logging
 import re
 import time
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,9 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from .core import DomainError
+
+LOG = logging.getLogger(__name__)
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 DAY_MS = 86_400_000
 UNITS = 100_000_000
@@ -123,7 +127,8 @@ class BinancePayClient:
             return None
         if amount_units == 0:
             raise PaymentError("Binance Pay returned a zero income amount")
-        receiver, payer = row.get("receiverInfo"), row.get("payerInfo", {})
+        receiver = row.get("receiverInfo")
+        payer = {} if row.get("payerInfo") is None else row.get("payerInfo", {})
         if not isinstance(receiver, dict) or not any(receiver.get(k) for k in ("binanceId", "accountId")):
             raise PaymentError("Binance Pay income receiver could not be verified")
         if self.receiver_id not in (str(receiver.get("binanceId", "")), str(receiver.get("accountId", ""))):
@@ -167,7 +172,13 @@ class PaymentPoller:
         # Reconcile the bounded recent history on every run, so delayed indexing
         # behind an advanced checkpoint is still seen. Database references dedup.
         records = self.client.history(start, current)
+        recorded = 0
         for payment in records:
-            self.service.record_payment(**payment)
+            try:
+                self.service.record_payment(**payment)
+            except (DomainError, ValueError) as exc:
+                LOG.warning("Payment record skipped (%s)", type(exc).__name__)
+                continue
+            recorded += 1
         self.service.set_checkpoint("binance_pay", current)
-        return len(records)
+        return recorded

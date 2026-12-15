@@ -6,5 +6,6 @@
     missingok
     notifempty
     copytruncate
+    create 0640 team-mail team-mail
     su team-mail team-mail
 }

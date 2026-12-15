@@ -466,17 +466,22 @@ def test_review_h2_409_pending_lock_and_guest_reuse_no_orphan_users():
         service.import_emails(1, 'r1@example.com\nr2@example.com')
 
         def handler(request):
+            if request.method == 'GET':
+                return httpx.Response(200, json={
+                    'success': True,
+                    'data': {'order': {'id': 'gw-guest-reuse', 'status': 'PENDING'}},
+                })
             body = json.loads(request.content.decode('utf-8'))
             seen.append(body)
             if body.get('amountBaht') == 999:
                 return httpx.Response(409, json={'success': False, 'error': 'active pending lock'})
-            return httpx.Response(200, json={
+            return httpx.Response(201, json={
                 'success': True,
                 'data': {'order': {
                     'id': 'gw-guest-reuse', 'order_ref': body['orderRef'],
                     'uniqueAmountBaht': '11.00',
                     'expires_at': (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
-                }, 'reusedExisting': len(seen) > 1},
+                }},
             })
 
         c = _make_store_client(service, handler)
@@ -484,11 +489,19 @@ def test_review_h2_409_pending_lock_and_guest_reuse_no_orphan_users():
         conflict = c.post('/api/v1/store/topups', headers=headers, json={'user_id': 777, 'amount_baht': 999})
         assert conflict.status_code == 409
 
+        bad_ip = c.post('/api/v1/store/guest-checkout', headers=headers, json={'quantity': 1, 'customer_ip': 'invalid-ip!'})
+        assert bad_ip.status_code == 400
+
         first = c.post('/api/v1/store/guest-checkout', headers=headers, json={'quantity': 1, 'customer_ip': '198.51.100.9'})
         second = c.post('/api/v1/store/guest-checkout', headers=headers, json={'quantity': 1, 'customer_ip': '198.51.100.9'})
-        assert first.status_code == 201 and second.status_code == 200
-        assert seen[1]['userId'] == 'guest'
+        assert first.status_code == 201 and second.status_code == 409
+        assert seen[1]['userId'] != 'guest'
+        assert seen[2]['userId'] != 'guest' and seen[2]['userId'] != seen[1]['userId']
         assert len([u for u in service.list_users(platform='web') if u['id'] >= 8_000_000_000_000_000_000]) == 1
+
+        guest_token = first.json()['guest_token']
+        assert c.get('/api/v1/store/guest-checkout/gw-guest-reuse', headers={**headers, 'X-Guest-Token': 'wrong'}).status_code == 403
+        assert c.get('/api/v1/store/guest-checkout/gw-guest-reuse', headers={**headers, 'X-Guest-Token': guest_token}).status_code == 200
 
         cfg = SimpleNamespace(owner_id=999, admin_ids=frozenset({999}), max_order_quantity=100, payment_gateway_configured=True)
         ctrl = TelegramController(service, cfg)

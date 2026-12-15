@@ -11,7 +11,6 @@ dependencies = [
   "aiogram>=3.20,<4", "SQLAlchemy>=2.0.40,<3", "psycopg[binary]>=3.2,<4",
   "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "httpx>=0.28,<1",
   "jinja2>=3.1.6,<4", "python-multipart>=0.0.20,<1", "python-dotenv>=1.1,<2",
-  "itsdangerous>=2.2,<3",
 ]
 
 [project.optional-dependencies]

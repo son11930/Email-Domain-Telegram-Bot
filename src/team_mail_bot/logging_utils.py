@@ -10,7 +10,9 @@ class RedactingFormatter(logging.Formatter):
     def __init__(self, settings):
         super().__init__('%(asctime)s %(levelname)s %(name)s %(message)s')
         fields = ('telegram_bot_token', 'binance_api_key', 'binance_api_secret',
-                  'slipok_api_key', 'payment_gateway_api_key',
+                  'slipok_api_key', 'slipok_branch_id',
+                  'bank_account_name', 'bank_account_number',
+                  'payment_gateway_api_key',
                   'payment_gateway_webhook_secret', 'store_api_key',
                   'database_url', 'session_secret', 'supabase_publishable_key',
                   'discord_topup_webhook_url', 'discord_order_webhook_url')
@@ -36,6 +38,8 @@ class RedactingFormatter(logging.Formatter):
             rendered = rendered.replace(secret, '[REDACTED]')
         rendered = re.sub(r'(signature=)[^&\s\x27\x22]+', r'\1[REDACTED]', rendered)
         rendered = re.sub(r'/bot\d+:[A-Za-z0-9_-]+', '/bot[REDACTED]', rendered)
+        rendered = re.sub(r'(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+', r'\1[REDACTED]', rendered)
+        rendered = re.sub(r'(admin_session=)[^;\s\x27\x22]+', r'\1[REDACTED]', rendered)
         return re.sub(r'(/api/webhooks/)[^\s\x27\x22?]+', r'\1[REDACTED]', rendered)
 
 

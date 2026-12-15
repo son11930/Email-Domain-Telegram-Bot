@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import String, case, cast, func, literal, or_, select, update
+from sqlalchemy import String, case, cast, func, literal, literal_column, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -41,6 +41,12 @@ def validate_platform(value):
     if not isinstance(value, str) or value not in VALID_PLATFORMS:
         raise DomainError('Invalid platform')
     return value
+
+
+def _validate_limit(limit):
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 10_000):
+        raise DomainError('Invalid query limit')
+    return limit
 
 class DomainError(Exception):
     """A safe, user-visible validation or business rule failure."""
@@ -118,6 +124,15 @@ def _partial_email_jobs():
             .group_by(order_id_expression).subquery())
 
 
+def _dashboard_daily_orders_query(start_utc, dialect):
+    day_expr = (func.date(func.timezone(literal_column("'Asia/Bangkok'"), Order.created_at))
+                if dialect == 'postgresql'
+                else func.date(Order.created_at, '+7 hours'))
+    return (select(day_expr.label('report_day'), func.coalesce(func.sum(Order.quantity), 0))
+            .where(Order.status != 'refunded', Order.created_at >= start_utc)
+            .group_by(day_expr))
+
+
 def _report_partial_delivery_query(session, start_utc, end_utc, *, limit, dialect=None):
     timestamp = Order.delivered_at
     day_expression = (func.date(func.timezone('Asia/Bangkok', timestamp))
@@ -167,6 +182,20 @@ class AppService:
             raise DomainError('User not found; send /start first')
         return row
 
+    def _is_telegram_admin(self, user):
+        return (user.platform or 'telegram') == 'telegram' and user.id in self.admin_ids
+
+    def _read_price(self, session):
+        row = session.get(Setting, 'price_units')
+        return row.value if row is not None else self.price_units
+
+    def _read_bank_rate(self, session):
+        row = session.get(Setting, 'bank_rate_satang')
+        value = row.value if row is not None else BANK_RATE_SATANG
+        if type(value) is not int or not 0 < value <= MAX_BANK_RATE_SATANG:
+            raise DomainError('Invalid bank credit rate setting')
+        return value
+
     def ensure_user(self, user_id, name='', platform='telegram'):
         positive_id(user_id)
         platform = validate_platform(platform)
@@ -175,16 +204,18 @@ class AppService:
         with self.factory.begin() as session:
             insert_once(session, User, {'id': user_id, 'platform': platform, 'name': name[:256], 'balance_units': 0}, 'id')
             user = self._user(session, user_id, True)
-            user.name = name[:256]
-            if platform != 'telegram':
-                user.platform = platform
+            if (user.platform or 'telegram') != platform:
+                raise DomainError('User ID belongs to another platform')
+            if name or user.name == '':
+                user.name = name[:256]
             return dto(user)
 
     def get_user(self, user_id):
         with self.factory() as session:
             return dto(self._user(session, user_id))
 
-    def list_users(self, query='', platform='all'):
+    def list_users(self, query='', platform='all', limit=None):
+        _validate_limit(limit)
         with self.factory() as session:
             statement = select(User).order_by(User.id)
             if platform in VALID_PLATFORMS:
@@ -193,23 +224,72 @@ class AppService:
                 search = str(query)
                 statement = statement.where(or_(cast(User.id, String).icontains(search, autoescape=True),
                                                 User.name.icontains(search, autoescape=True)))
+            if limit is not None:
+                statement = statement.limit(limit)
             return [dto(row) for row in session.scalars(statement)]
 
     def summary(self):
         with self.factory() as session:
-            count = lambda model, *clauses: session.scalar(select(func.count()).select_from(model).where(*clauses))
+            count = lambda model, *clauses: int(session.scalar(select(func.count()).select_from(model).where(*clauses)) or 0)
             paid_bank = count(BankPayment, BankPayment.status == 'paid')
             paid_gateway = count(GatewayTopup, GatewayTopup.status == 'paid')
             review_bank = count(BankPayment, BankPayment.status == 'needs_review')
+            review_gateway = count(GatewayTopup, GatewayTopup.fulfillment_status == 'needs_review')
+            sales_sum = session.scalar(select(func.coalesce(func.sum(Order.total_units), 0)).where(
+                Order.status.not_in(('failed', 'refunded'))))
+            topup_sum = (
+                int(session.scalar(select(func.coalesce(func.sum(Payment.amount_units), 0)).where(Payment.status == 'paid')) or 0)
+                + int(session.scalar(select(func.coalesce(func.sum(BankTopup.credited_units), 0)).where(BankTopup.status == 'paid')) or 0)
+                + int(session.scalar(select(func.coalesce(func.sum(GatewayTopup.credited_units), 0)).where(GatewayTopup.status == 'paid')) or 0)
+            )
             return {'users': count(User), 'available_emails': count(Email, Email.status == 'available'),
                     'orders': count(Order), 'successful_topups': count(Payment, Payment.status == 'paid') + paid_bank + paid_gateway,
-                    'needs_review': count(Payment, Payment.status == 'needs_review') + review_bank,
+                    'needs_review': count(Payment, Payment.status == 'needs_review') + review_bank + review_gateway,
                     'pending_outbox': count(Outbox, Outbox.status.in_(('pending', 'processing'))),
-                    'total_sales_units': session.scalar(select(func.coalesce(func.sum(Order.total_units), 0))),
-                    'total_topup_units': session.scalar(select(func.coalesce(func.sum(Payment.amount_units), 0)).where(Payment.status == 'paid')) +
-                                         session.scalar(select(func.coalesce(func.sum(BankTopup.credited_units), 0)).where(BankTopup.status == 'paid')) +
-                                         session.scalar(select(func.coalesce(func.sum(GatewayTopup.credited_units), 0)).where(GatewayTopup.status == 'paid')),
-                    'price_units': self._price(session), 'bank_rate_satang': self._bank_rate(session)}
+                    'total_sales_units': int(sales_sum or 0),
+                    'total_topup_units': topup_sum,
+                    'price_units': self._read_price(session), 'bank_rate_satang': self._read_bank_rate(session)}
+
+    def dashboard_feeds(self):
+        bangkok = ZoneInfo('Asia/Bangkok')
+        today_th = utcnow().astimezone(bangkok).date()
+        days = [today_th - timedelta(days=i) for i in range(6, -1, -1)]
+        start_utc = datetime.combine(days[0], time.min, bangkok).astimezone(UTC)
+        with self.factory() as session:
+            inv_rows = session.execute(select(Email.status, func.count()).group_by(Email.status)).all()
+            inv_map = {status: int(cnt or 0) for status, cnt in inv_rows}
+            bank_cnt = (
+                int(session.scalar(select(func.count()).select_from(BankTopup)) or 0)
+                + int(session.scalar(select(func.count()).select_from(GatewayTopup).where(
+                    GatewayTopup.payment_method != 'USDT_BEP20')) or 0)
+            )
+            binance_cnt = (
+                int(session.scalar(select(func.count()).select_from(Topup)) or 0)
+                + int(session.scalar(select(func.count()).select_from(GatewayTopup).where(
+                    GatewayTopup.payment_method == 'USDT_BEP20')) or 0)
+            )
+            daily_rows = session.execute(
+                _dashboard_daily_orders_query(start_utc, session.bind.dialect.name)
+            ).all()
+            qty_by_day = {
+                (date.fromisoformat(r[0]) if isinstance(r[0], str) else r[0]): int(r[1] or 0)
+                for r in daily_rows if r[0] is not None
+            }
+            recent_orders = [dto(r) for r in session.scalars(select(Order).order_by(Order.created_at.desc()).limit(5))]
+            return {
+                'inventory': {
+                    'available': inv_map.get('available', 0),
+                    'allocated': inv_map.get('allocated', 0),
+                    'deleted': inv_map.get('deleted', 0),
+                },
+                'provider_counts': {'bank_count': bank_cnt, 'binance_count': binance_cnt},
+                'daily_orders': [
+                    {'date': d.isoformat(), 'label': d.strftime('%d/%m'), 'qty': qty_by_day.get(d, 0)}
+                    for d in days
+                ],
+                'recent_orders': recent_orders,
+                'recent_topups': self._topup_rows(session, limit=5),
+            }
 
     def sales_report(self, start_date=None, end_date=None, *, all_time=False):
         if type(all_time) is not bool:
@@ -456,7 +536,8 @@ class AppService:
             session.add(Audit(actor_id=actor_id, action='import_emails', details=result))
         return result
 
-    def list_emails(self, status='available', query=''):
+    def list_emails(self, status='available', query='', limit=None):
+        _validate_limit(limit)
         if status == 'sold':
             status = 'allocated'
         if status not in ('available', 'allocated', 'deleted', 'all'):
@@ -467,7 +548,21 @@ class AppService:
                 statement = statement.where(Email.status == status)
             if query:
                 statement = statement.where(Email.email.icontains(str(query), autoescape=True))
+            if limit is not None:
+                statement = statement.limit(limit)
             return [dto(row) for row in session.scalars(statement)]
+
+    def list_available_emails_by_ids(self, ids):
+        if (not isinstance(ids, list) or len(ids) > 500
+                or any(type(value) is not int or not 0 < value < 2**63 for value in ids)):
+            raise DomainError('Invalid email ID list')
+        if not ids:
+            return []
+        unique_ids = sorted(set(ids))
+        with self.factory() as session:
+            rows = session.scalars(select(Email).where(
+                Email.id.in_(unique_ids), Email.status == 'available').order_by(Email.id.desc()))
+            return [dto(row) for row in rows]
 
     def delete_email(self, actor_id, email_id, reason):
         actor_id = actor_text(actor_id)
@@ -524,34 +619,52 @@ class AppService:
             if expected_balance_units is not None and expected_balance_units != user.balance_units:
                 raise DomainError('Balance changed; review and confirm again')
             delta = delta_units if delta_units is not None else target_units - user.balance_units
-            self._ledger(session, user, delta, reference, reason, actor_id)
-            session.add(Audit(actor_id=actor_id, action='adjust_credit', details={'user_id': user_id, 'delta_units': delta, 'reason': reason}))
-            session.flush()
+            try:
+                with session.begin_nested():
+                    self._ledger(session, user, delta, reference, reason, actor_id)
+                    session.add(Audit(actor_id=actor_id, action='adjust_credit', details={'user_id': user_id, 'delta_units': delta, 'reason': reason}))
+                    session.flush()
+            except IntegrityError:
+                raise DomainError('Request key already used') from None
             row = session.scalar(select(Ledger).where(Ledger.reference == reference))
             return {'id': row.id, 'user_id': user_id, 'balance_units': user.balance_units, 'delta_units': delta}
 
-    def list_audit(self):
+    def list_audit(self, limit=500):
+        _validate_limit(limit)
         with self.factory() as session:
-            return [dto(row) for row in session.scalars(select(Audit).order_by(Audit.id.desc()))]
+            statement = select(Audit).order_by(Audit.id.desc())
+            if limit is not None:
+                statement = statement.limit(limit)
+            return [dto(row) for row in session.scalars(statement)]
 
     def _order(self, session, order):
         emails = session.scalars(select(Email.email).join(OrderItem, OrderItem.email_id == Email.id)
                                  .where(OrderItem.order_id == order.id).order_by(OrderItem.id)).all()
         return {**dto(order), 'emails': list(emails)}
 
-    def purchase(self, user_id, quantity, request_key, expected_price_units=None, include_emails=True, platform=None):
+    def purchase(self, user_id, quantity, request_key, expected_price_units=None,
+                 include_emails=True, platform=None, _locked_price_units=None):
         globals()['request_key'](request_key)
         if type(quantity) is not int or not 1 <= quantity <= self.max_order_quantity:
             raise DomainError('Invalid order quantity')
+        if _locked_price_units is not None:
+            money(_locked_price_units, True)
         key = f'{user_id}:{request_key}'
         with self.factory.begin() as session:
             user = self._user(session, user_id, True)
-            effective_platform = validate_platform(platform) if platform is not None else (user.platform or 'telegram')
+            user_platform = user.platform or 'telegram'
+            if platform is not None:
+                requested_platform = validate_platform(platform)
+                if user_platform != requested_platform:
+                    raise DomainError('User ID belongs to another platform')
+                effective_platform = requested_platform
+            else:
+                effective_platform = user_platform
             previous = session.scalar(select(Order).where(Order.request_key == key))
             if previous:
                 result = (self._order(session, previous) if include_emails else dto(previous))
                 return {**result, 'idempotent_replay': True}
-            price = self._price(session, shared_lock=True)
+            price = int(_locked_price_units) if _locked_price_units is not None else self._price(session, shared_lock=True)
             if expected_price_units is not None and expected_price_units != price:
                 raise DomainError('Price changed; please confirm the new price')
             total = quantity * price
@@ -574,7 +687,7 @@ class AppService:
                 email.status = 'allocated'
                 session.add(OrderItem(order_id=order_id, email_id=email.id))
             if is_direct:
-                if user.id not in self.admin_ids:
+                if not self._is_telegram_admin(user):
                     self._enqueue(session, 'discord_order', {
                         'order_id': order_id, 'user_id': user_id, 'user_name': user.name,
                         'platform': effective_platform, 'quantity': quantity, 'total_units': total,
@@ -586,11 +699,14 @@ class AppService:
             result = self._order(session, order) if include_emails else dto(order)
             return {**result, 'idempotent_replay': False}
 
-    def list_orders(self, platform='all'):
+    def list_orders(self, platform='all', limit=500):
+        _validate_limit(limit)
         with self.factory() as session:
             statement = select(Order).order_by(Order.created_at.desc())
             if platform in VALID_PLATFORMS:
                 statement = statement.where(Order.platform == platform)
+            if limit is not None:
+                statement = statement.limit(limit)
             return [dto(row) for row in session.scalars(statement)]
 
     def refund_order(self, actor_id, order_id, reason, request_key):
@@ -602,17 +718,26 @@ class AppService:
             if original is None:
                 raise DomainError('Order not found')
             user = self._user(session, original.user_id, True)
-            order = session.scalar(select(Order).where(Order.id == order_id).with_for_update())
+            order = session.scalar(select(Order).where(Order.id == order_id).with_for_update()
+                                   .execution_options(populate_existing=True))
             reference = 'refund:' + order_id
             previous = session.scalar(select(Ledger).where(Ledger.reference == reference))
             if previous:
                 return {'order_id': order_id, 'status': 'refunded', 'balance_units': previous.after_units}
-            self._ledger(session, user, order.total_units, reference, reason, actor_id)
+            if order.status == 'failed':
+                raise DomainError('Order has already failed and been refunded')
+            already_refunded = int(session.scalar(select(func.coalesce(func.sum(Ledger.delta_units), 0)).where(
+                Ledger.reference.like(f'delivery-refund:{order.id}:%'),
+                Ledger.delta_units > 0)) or 0)
+            remaining = order.total_units - already_refunded
+            if remaining <= 0:
+                raise DomainError('Order has already been fully refunded')
+            self._ledger(session, user, remaining, reference, reason, actor_id)
             order.status = 'refunded'
-            if user.id not in self.admin_ids:
+            if not self._is_telegram_admin(user):
                 self._enqueue(session, 'discord_order', {
                     'order_id': order.id, 'user_id': user.id, 'user_name': user.name,
-                    'quantity': order.quantity, 'total_units': order.total_units,
+                    'quantity': order.quantity, 'total_units': remaining,
                     'balance_units': user.balance_units, 'status': 'refunded',
                     'failure_reason': reason},
                     'discord_order:refunded:' + order_id)
@@ -625,8 +750,46 @@ class AppService:
                     delivery.lease_token = None
                     delivery.last_error = 'Cancelled: order refunded'
             session.add(Audit(actor_id=actor_id, action='refund_order', details={
-                'order_id': order_id, 'reason': reason, 'request_key': request_key}))
+                'order_id': order_id, 'reason': reason, 'request_key': request_key,
+                'refunded_units': remaining}))
             return {'order_id': order_id, 'status': 'refunded', 'balance_units': user.balance_units}
+
+    def _review_bank_payment(self, session, actor_id, transaction_id, user, reason, request_key):
+        bank_payment = session.scalar(select(BankPayment).where(
+            BankPayment.trans_ref == transaction_id).with_for_update())
+        if bank_payment is None:
+            raise DomainError('Payment cannot be credited')
+        reference = 'bank-payment:' + transaction_id
+        previous = session.scalar(select(Ledger).where(Ledger.reference == reference))
+        if previous:
+            if previous.user_id != user.id:
+                raise DomainError('Payment already belongs to another user')
+            return {'status': 'paid', 'user_id': user.id, 'balance_units': previous.after_units}
+        if bank_payment.status != 'needs_review':
+            raise DomainError('Payment has already been processed')
+        topup = session.scalar(select(BankTopup).where(BankTopup.id == bank_payment.topup_id).with_for_update())
+        if topup is not None and topup.user_id != user.id:
+            raise DomainError('Reserved payment belongs to another user')
+        if topup is not None and topup.status == 'paid':
+            raise DomainError('This reserved amount has already been credited')
+        credit_units = (
+            topup.credited_units if topup is not None and bank_payment.amount_satang == topup.expected_satang
+            else bank_satang_to_units(bank_payment.amount_satang, self._bank_rate(session, shared_lock=True))
+        )
+        self._ledger(session, user, credit_units, reference, reason, actor_id)
+        bank_payment.status = 'paid'
+        if topup is not None:
+            topup.status = 'paid'
+        payload = {'topup_id': topup.id if topup else transaction_id, 'user_id': user.id,
+                   'user_name': user.name, 'platform': user.platform or 'telegram',
+                   'amount_units': credit_units, 'balance_units': user.balance_units}
+        if (user.platform or 'telegram') == 'telegram':
+            self._enqueue(session, 'telegram_topup', payload, 'telegram_bank_review:' + transaction_id)
+        self._enqueue(session, 'discord_topup', payload, 'discord_bank_review:' + transaction_id)
+        session.add(Audit(actor_id=actor_id, action='review_payment', details={
+            'transaction_id': transaction_id, 'user_id': user.id, 'reason': reason,
+            'request_key': request_key, 'provider': 'bank'}))
+        return {'status': 'paid', 'user_id': user.id, 'balance_units': user.balance_units}
 
     def review_payment(self, actor_id, transaction_id, user_id, reason, request_key):
         actor_id = actor_text(actor_id)
@@ -635,7 +798,9 @@ class AppService:
         with self.factory.begin() as session:
             user = self._user(session, user_id, True)
             payment = session.scalar(select(Payment).where(Payment.transaction_id == transaction_id).with_for_update())
-            if payment is None or payment.currency != 'USDT' or payment.amount_units <= 0:
+            if payment is None:
+                return self._review_bank_payment(session, actor_id, transaction_id, user, reason, request_key)
+            if payment.currency != 'USDT' or payment.amount_units <= 0:
                 raise DomainError('Payment cannot be credited')
             reference = 'payment:' + transaction_id
             previous = session.scalar(select(Ledger).where(Ledger.reference == reference))
@@ -690,18 +855,29 @@ class AppService:
                 Outbox.status.in_(('pending', 'processing'))).limit(1))
             if active:
                 raise DomainError('รายการส่งซ้ำกำลังดำเนินการอยู่ กรุณารอสักครู่')
+            resend_count = int(session.scalar(select(func.count()).select_from(Outbox).where(
+                Outbox.topic == 'telegram_order',
+                Outbox.dedupe_key.like(f'resend:{order_id}:%'))) or 0)
+            if resend_count >= 5:
+                raise DomainError('ส่งซ้ำครบจำนวนสูงสุดแล้ว (สูงสุด 5 ครั้งต่อคำสั่งซื้อ)')
             self._enqueue(session, 'telegram_order', {
                 'order_id': order.id, 'user_id': user_id,
                 'delivery_mode': 'resend', 'refund_eligible': False},
                 f'resend:{order_id}:{resend_key}')
             return {'order_id': order.id, 'status': order.status}
 
-    def history(self, user_id):
+    def history(self, user_id, limit=500):
+        _validate_limit(limit)
         with self.factory() as session:
             self._user(session, user_id)
-            return {'orders': [dto(row) for row in session.scalars(select(Order).where(Order.user_id == user_id).order_by(Order.created_at.desc()))],
-                    'ledger': [dto(row) for row in session.scalars(select(Ledger).where(Ledger.user_id == user_id).order_by(Ledger.id.desc()))],
-                    'topups': self._topup_rows(session, user_id)}
+            order_q = select(Order).where(Order.user_id == user_id).order_by(Order.created_at.desc())
+            ledger_q = select(Ledger).where(Ledger.user_id == user_id).order_by(Ledger.id.desc())
+            if limit is not None:
+                order_q = order_q.limit(limit)
+                ledger_q = ledger_q.limit(limit)
+            return {'orders': [dto(row) for row in session.scalars(order_q)],
+                    'ledger': [dto(row) for row in session.scalars(ledger_q)],
+                    'topups': self._topup_rows(session, user_id, limit=limit)}
 
     def request_topup(self, user_id, base_units):
         money(base_units, True)
@@ -747,12 +923,13 @@ class AppService:
                 row.status = 'cancelled'
             return dto(row)
 
-    def list_topups(self):
+    def list_topups(self, limit=500):
+        _validate_limit(limit)
         with self.factory() as session:
-            return self._topup_rows(session)
+            return self._topup_rows(session, limit=limit)
 
     @staticmethod
-    def _topup_rows(session, user_id=None):
+    def _topup_rows(session, user_id=None, limit=None):
         bank_query = select(BankTopup).order_by(BankTopup.created_at.desc())
         binance_query = select(Topup).order_by(Topup.created_at.desc())
         gateway_query = select(GatewayTopup).order_by(GatewayTopup.created_at.desc())
@@ -760,6 +937,10 @@ class AppService:
             bank_query = bank_query.where(BankTopup.user_id == user_id)
             binance_query = binance_query.where(Topup.user_id == user_id)
             gateway_query = gateway_query.where(GatewayTopup.user_id == user_id)
+        if limit is not None:
+            bank_query = bank_query.limit(limit)
+            binance_query = binance_query.limit(limit)
+            gateway_query = gateway_query.limit(limit)
         rows = []
         for row in session.scalars(binance_query):
             rows.append({'id': row.id, 'user_id': row.user_id, 'provider': 'Binance',
@@ -783,7 +964,8 @@ class AppService:
                          'credited_units': row.credited_units, 'status': row.status,
                          'created_at': aware(row.created_at).isoformat(),
                          'expires_at': aware(row.expires_at).isoformat()})
-        return sorted(rows, key=lambda item: item['created_at'], reverse=True)
+        ordered = sorted(rows, key=lambda item: item['created_at'], reverse=True)
+        return ordered[:limit] if limit is not None else ordered
 
     def expire_topups(self, now=None):
         now = aware(now or utcnow())
@@ -881,6 +1063,20 @@ class AppService:
                         raise DomainError('สลิปรูปนี้เคยส่งตรวจแล้ว ระบบจะไม่ส่งตรวจซ้ำ') from None
             raise DomainError('ครบโควตาตรวจสลิปแล้ว (สูงสุด 5 ครั้งต่อวันตามเวลาไทย)')
 
+    def release_slip_verification(self, user_id, image_sha256):
+        positive_id(user_id)
+        if not isinstance(image_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', image_sha256):
+            raise DomainError('Invalid image hash')
+        with self.factory.begin() as session:
+            self._user(session, user_id, True)
+            row = session.scalar(select(SlipVerificationAttempt).where(
+                SlipVerificationAttempt.user_id == user_id,
+                SlipVerificationAttempt.image_sha256 == image_sha256).with_for_update())
+            if row is None:
+                return False
+            session.delete(row)
+            return True
+
     def complete_bank_topup(self, user_id, topup_id, trans_ref, amount_satang, occurred_at):
         positive_id(user_id)
         if not isinstance(trans_ref, str) or not trans_ref.strip() or len(trans_ref) > 256:
@@ -891,6 +1087,7 @@ class AppService:
             raise DomainError('Bank transaction time must include timezone')
         occurred_at = aware(occurred_at)
         with self.factory.begin() as session:
+            user = self._user(session, user_id, True)
             topup = session.scalar(select(BankTopup).where(
                 BankTopup.id == topup_id, BankTopup.user_id == user_id).with_for_update())
             if topup is None:
@@ -906,11 +1103,15 @@ class AppService:
             payment = BankPayment(trans_ref=trans_ref, topup_id=topup_id,
                                   amount_satang=amount_satang, occurred_at=occurred_at,
                                   status='needs_review')
-            session.add(payment)
-            session.flush()
+            try:
+                with session.begin_nested():
+                    session.add(payment)
+                    session.flush()
+            except IntegrityError:
+                raise DomainError('This transaction reference was already used') from None
             if not valid:
+                LOG.warning('Bank payment requires manual review: trans_ref=%s topup_id=%s', trans_ref, topup_id)
                 return {'status': 'needs_review', 'topup_id': topup_id}
-            user = self._user(session, user_id, True)
             self._ledger(session, user, topup.credited_units, 'bank-payment:' + trans_ref,
                          'Bank transfer top-up')
             topup.status = payment.status = 'paid'
@@ -922,20 +1123,45 @@ class AppService:
             self._enqueue(session, 'discord_topup', payload, 'discord_bank_topup:' + topup.id)
             return {'status': 'paid', 'topup_id': topup.id}
 
-    def create_gateway_topup(self, user_id, *, gateway_order_id, order_ref, payment_method,
-                             currency, credited_units, expires_at, amount_satang=None,
-                             amount_units=0, platform=None):
+    def _validate_gateway_topup_inputs(self, user_id, *, gateway_order_id, order_ref,
+                                       credited_units, expires_at, amount_satang,
+                                       amount_units, guest_quantity, locked_price_units,
+                                       guest_token_hash):
         positive_id(user_id)
         money(credited_units, True)
+        if type(amount_units) is not int or not 0 <= amount_units <= MAX_UNITS:
+            raise DomainError('Invalid gateway amount')
+        if amount_satang is not None and (type(amount_satang) is not int or amount_satang <= 0):
+            raise DomainError('Invalid gateway satang amount')
+        if guest_quantity is not None and (type(guest_quantity) is not int or not 1 <= guest_quantity <= self.max_order_quantity):
+            raise DomainError('Invalid guest quantity')
+        if locked_price_units is not None:
+            money(locked_price_units, True)
+        if guest_token_hash is not None and (not isinstance(guest_token_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', guest_token_hash)):
+            raise DomainError('Invalid guest token hash')
         if not isinstance(gateway_order_id, str) or not gateway_order_id.strip() or len(gateway_order_id) > 128:
             raise DomainError('Invalid gateway order ID')
         if not isinstance(order_ref, str) or not order_ref.strip() or len(order_ref) > 128:
             raise DomainError('Invalid gateway order reference')
         if not isinstance(expires_at, datetime) or expires_at.tzinfo is None:
             raise DomainError('Gateway top-up expiry must include timezone')
+
+    def create_gateway_topup(self, user_id, *, gateway_order_id, order_ref, payment_method,
+                             currency, credited_units, expires_at, amount_satang=None,
+                             amount_units=0, platform=None, guest_quantity=None,
+                             locked_price_units=None, guest_token_hash=None):
+        self._validate_gateway_topup_inputs(
+            user_id, gateway_order_id=gateway_order_id, order_ref=order_ref,
+            credited_units=credited_units, expires_at=expires_at, amount_satang=amount_satang,
+            amount_units=amount_units, guest_quantity=guest_quantity,
+            locked_price_units=locked_price_units, guest_token_hash=guest_token_hash,
+        )
         with self.factory.begin() as session:
             user = self._user(session, user_id, True)
-            effective_platform = validate_platform(platform) if platform is not None else (user.platform or 'telegram')
+            user_platform = user.platform or 'telegram'
+            effective_platform = validate_platform(platform) if platform is not None else user_platform
+            if user_platform != effective_platform:
+                raise DomainError('User ID belongs to another platform')
             existing = session.scalar(select(GatewayTopup).where(
                 GatewayTopup.gateway_order_id == gateway_order_id.strip()))
             if existing:
@@ -943,69 +1169,97 @@ class AppService:
                     raise DomainError('Gateway order already belongs to another user')
                 return dto(existing)
             row = GatewayTopup(
-                id=str(uuid4()),
-                gateway_order_id=gateway_order_id.strip(),
-                order_ref=order_ref.strip(),
-                user_id=user_id,
-                platform=effective_platform,
-                payment_method=str(payment_method)[:30],
-                currency=str(currency).upper()[:10],
-                amount_satang=amount_satang,
-                amount_units=amount_units,
-                credited_units=credited_units,
-                status='pending',
-                expires_at=aware(expires_at),
+                id=str(uuid4()), gateway_order_id=gateway_order_id.strip(),
+                order_ref=order_ref.strip(), user_id=user_id, platform=effective_platform,
+                payment_method=str(payment_method)[:30], currency=str(currency).upper()[:10],
+                amount_satang=amount_satang, amount_units=amount_units,
+                credited_units=credited_units, guest_quantity=guest_quantity,
+                locked_price_units=locked_price_units, guest_token_hash=guest_token_hash,
+                status='pending', expires_at=aware(expires_at),
             )
-            session.add(row)
-            session.flush()
+            try:
+                with session.begin_nested():
+                    session.add(row)
+                    session.flush()
+            except IntegrityError:
+                raise DomainError('Gateway order or reference already exists') from None
             return dto(row)
 
-    def _auto_fulfill_guest_checkout(self, user_id, platform, order_ref, gateway_order_id):
-        if platform != 'web' or not isinstance(order_ref, str):
-            return
-        match = re.match(r'^GUEST-(\d+)-[A-F0-9]+$', order_ref.strip())
-        if not match:
-            return
-        quantity = int(match.group(1))
+    def _mark_guest_fulfillment(self, gateway_order_id, status, *, quantity=None):
+        with self.factory.begin() as session:
+            preview = session.scalar(select(GatewayTopup).where(
+                GatewayTopup.gateway_order_id == gateway_order_id))
+            if preview is None:
+                return
+            user = self._user(session, preview.user_id, True)
+            row = session.scalar(select(GatewayTopup).where(
+                GatewayTopup.id == preview.id).with_for_update()
+                .execution_options(populate_existing=True))
+            row.fulfillment_status = status
+            if status == 'needs_review':
+                self._enqueue(session, 'discord_order', {
+                    'order_id': row.id, 'user_id': user.id, 'user_name': user.name,
+                    'platform': 'web', 'quantity': quantity or row.guest_quantity or 1,
+                    'total_units': row.credited_units, 'balance_units': user.balance_units,
+                    'status': 'failed',
+                    'failure_reason': 'Guest checkout paid but fulfillment failed — manual review required',
+                }, 'discord_guest_review:' + gateway_order_id)
+
+    def _auto_fulfill_guest_checkout(self, user_id, platform, order_ref, gateway_order_id,
+                                     *, guest_quantity=None, locked_price_units=None):
+        if platform != 'web':
+            return False
+        quantity = guest_quantity
+        if quantity is None:
+            if not isinstance(order_ref, str):
+                return False
+            match = re.match(r'^GUEST-(\d+)-[A-F0-9]+$', order_ref.strip())
+            if not match:
+                return False
+            quantity = int(match.group(1))
         try:
             self.purchase(
                 user_id, quantity, f'guest:{gateway_order_id}',
                 include_emails=False, platform='web',
+                _locked_price_units=locked_price_units,
             )
         except DomainError as exc:
             LOG.warning(
-                'Guest checkout auto-fulfillment deferred for gateway_order_id=%s user_id=%s (%s)',
+                'Guest checkout auto-fulfillment failed for gateway_order_id=%s user_id=%s (%s)',
                 gateway_order_id, user_id, type(exc).__name__,
             )
-            return
+            self._mark_guest_fulfillment(gateway_order_id, 'needs_review', quantity=quantity)
+            return True
+        self._mark_guest_fulfillment(gateway_order_id, 'fulfilled')
+        return True
 
     def complete_gateway_topup(self, gateway_order_id, *, paid_at=None, order_ref=None):
         if not isinstance(gateway_order_id, str) or not gateway_order_id.strip():
             raise DomainError('Invalid gateway order ID')
         clean_id = gateway_order_id.strip()
         with self.factory.begin() as session:
-            row = session.scalar(select(GatewayTopup).where(
-                GatewayTopup.gateway_order_id == clean_id).with_for_update())
-            if row is None:
+            preview = session.scalar(select(GatewayTopup).where(
+                GatewayTopup.gateway_order_id == clean_id))
+            if preview is None:
                 raise DomainError('Gateway top-up not found')
+            user = self._user(session, preview.user_id, True)
+            row = session.scalar(select(GatewayTopup).where(
+                GatewayTopup.id == preview.id).with_for_update()
+                .execution_options(populate_existing=True))
+            if order_ref and isinstance(order_ref, str) and order_ref.strip() != row.order_ref:
+                LOG.warning('Gateway order_ref mismatch for gateway_order_id=%s', clean_id)
             reference = 'gateway:' + row.gateway_order_id
             previous = session.scalar(select(Ledger).where(Ledger.reference == reference))
-            effective_platform = row.platform or 'telegram'
+            effective_platform = row.platform or user.platform or 'telegram'
             if previous or row.status == 'paid':
                 result = {
                     'status': 'paid', 'topup_id': row.id, 'user_id': row.user_id,
-                    'balance_units': previous.after_units if previous else self._user(session, row.user_id).balance_units,
+                    'balance_units': previous.after_units if previous else user.balance_units,
                 }
-                effective_ref = row.order_ref
-                row_user_id = row.user_id
             else:
-                user = self._user(session, row.user_id, True)
-                effective_platform = row.platform or user.platform or 'telegram'
                 self._ledger(session, user, row.credited_units, reference, f'Gateway top-up ({row.payment_method})')
                 row.status = 'paid'
                 row.paid_at = aware(paid_at) if isinstance(paid_at, datetime) else utcnow()
-                if order_ref and isinstance(order_ref, str):
-                    row.order_ref = order_ref.strip()[:128]
                 payload = {'topup_id': row.id, 'user_id': user.id, 'user_name': user.name,
                            'platform': effective_platform,
                            'amount_units': row.credited_units, 'balance_units': user.balance_units}
@@ -1013,10 +1267,26 @@ class AppService:
                     self._enqueue(session, 'telegram_topup', payload, 'telegram_gateway_topup:' + row.id)
                 self._enqueue(session, 'discord_topup', payload, 'discord_gateway_topup:' + row.id)
                 result = {'status': 'paid', 'topup_id': row.id, 'user_id': user.id, 'balance_units': user.balance_units}
-                effective_ref = row.order_ref
-                row_user_id = user.id
-        self._auto_fulfill_guest_checkout(row_user_id, effective_platform, effective_ref, clean_id)
+            effective_ref = row.order_ref
+            row_user_id = user.id
+            guest_quantity = row.guest_quantity
+            locked_price_units = row.locked_price_units
+        ran_guest = self._auto_fulfill_guest_checkout(
+            row_user_id, effective_platform, effective_ref, clean_id,
+            guest_quantity=guest_quantity, locked_price_units=locked_price_units,
+        )
+        if ran_guest:
+            result = {**result, 'balance_units': self.get_user(row_user_id)['balance_units']}
         return result
+
+    def expire_gateway_topups(self, now=None, grace_seconds=300):
+        if type(grace_seconds) is not int or grace_seconds < 0:
+            raise DomainError('Invalid grace period')
+        cutoff = aware(now or utcnow()) - timedelta(seconds=grace_seconds)
+        with self.factory.begin() as session:
+            result = session.execute(update(GatewayTopup).where(
+                GatewayTopup.status == 'pending', GatewayTopup.expires_at <= cutoff).values(status='expired'))
+            return result.rowcount
 
     def mark_gateway_topup_status(self, gateway_order_id, status, *, user_id=None):
         if status not in ('expired', 'cancelled', 'failed'):
@@ -1043,10 +1313,13 @@ class AppService:
                 raise DomainError('ไม่พบรายการเติมเครดิตนี้')
             return dto(row)
 
-    def list_pending_gateway_topups(self):
+    def list_pending_gateway_topups(self, limit=100):
+        _validate_limit(limit)
         with self.factory() as session:
-            rows = session.scalars(select(GatewayTopup).where(GatewayTopup.status == 'pending').order_by(GatewayTopup.created_at))
-            return [dto(row) for row in rows]
+            query = select(GatewayTopup).where(GatewayTopup.status == 'pending').order_by(GatewayTopup.created_at)
+            if limit is not None:
+                query = query.limit(limit)
+            return [dto(row) for row in session.scalars(query)]
 
     def get_gateway_topup(self, gateway_order_id):
         if not isinstance(gateway_order_id, str) or not gateway_order_id.strip():
@@ -1057,9 +1330,33 @@ class AppService:
                 raise DomainError('Gateway top-up not found')
             return dto(row)
 
-    def list_payments(self):
+    def list_payments(self, limit=500):
+        _validate_limit(limit)
         with self.factory() as session:
-            return [dto(row) for row in session.scalars(select(Payment).order_by(Payment.occurred_at.desc()))]
+            bank_rate = self._read_bank_rate(session)
+            pay_q = select(Payment).order_by(Payment.occurred_at.desc())
+            bank_q = (select(BankPayment, BankTopup)
+                      .join(BankTopup, BankPayment.topup_id == BankTopup.id)
+                      .order_by(BankPayment.occurred_at.desc()))
+            if limit is not None:
+                pay_q = pay_q.limit(limit)
+                bank_q = bank_q.limit(limit)
+            rows = [dto(row) for row in session.scalars(pay_q)]
+            for bp, bt in session.execute(bank_q).all():
+                amt_units = (bt.credited_units if bp.amount_satang == bt.expected_satang
+                             else bank_satang_to_units(bp.amount_satang, bank_rate))
+                rows.append({
+                    'transaction_id': bp.trans_ref,
+                    'amount_units': amt_units,
+                    'currency': 'THB',
+                    'receiver_id': f'{bp.amount_satang / 100:.2f} THB',
+                    'order_type': 'BANK_TRANSFER',
+                    'occurred_at': aware(bp.occurred_at).isoformat(),
+                    'status': bp.status,
+                    'topup_id': bp.topup_id,
+                })
+            ordered = sorted(rows, key=lambda item: item['occurred_at'], reverse=True)
+            return ordered[:limit] if limit is not None else ordered
 
     def _finalize_order_delivery(self, session, order_id):
         order = session.scalar(select(Order).where(Order.id == order_id).with_for_update())
@@ -1080,7 +1377,7 @@ class AppService:
             order.status = 'delivered'
             order.delivered_at = utcnow()
             user = session.get(User, order.user_id)
-            if user.id not in self.admin_ids:
+            if not self._is_telegram_admin(user):
                 self._enqueue(session, 'discord_order', {
                     'order_id': order.id, 'user_id': user.id, 'user_name': user.name,
                     'quantity': order.quantity, 'total_units': order.total_units,
@@ -1104,7 +1401,7 @@ class AppService:
         review_required = refunded_count != failed_count
         order.status = ('delivery_review' if review_required else
                         'failed' if failed_count == order.quantity else 'partial_failed')
-        if order.status == 'partial_failed':
+        if order.status == 'partial_failed' or (order.status == 'delivery_review' and failed_count < order.quantity):
             order.delivered_at = utcnow()
         user = session.get(User, order.user_id)
         self._enqueue(session, 'telegram_delivery_failure', {
@@ -1113,7 +1410,7 @@ class AppService:
             'review_required': review_required,
             'balance_units': user.balance_units},
             'telegram_delivery_failure:' + order.id)
-        if user.id not in self.admin_ids:
+        if not self._is_telegram_admin(user):
             self._enqueue(session, 'discord_order', {
                 'order_id': order.id, 'user_id': user.id, 'user_name': user.name,
                 'quantity': failed_count, 'total_units': refund_units,
@@ -1171,6 +1468,8 @@ class AppService:
                 if (user.platform or 'telegram') == 'telegram':
                     self._enqueue(session, 'telegram_topup', payload, 'telegram_topup:' + candidate.id)
                 self._enqueue(session, 'discord_topup', payload, 'discord_topup:' + candidate.id)
+            else:
+                LOG.warning('Binance payment requires manual review: transaction_id=%s currency=%s', transaction_id, currency)
             return {'status': payment.status, 'topup_id': payment.topup_id}
 
     def get_checkpoint(self, name):
@@ -1206,15 +1505,65 @@ class AppService:
                 Outbox.status != 'done').values(
                     status='done', lease_token=None,
                     last_error='Superseded by final order status notification'))
+            priority = case((Outbox.topic.in_(('discord_order', 'discord_topup')), 1), else_=0)
             rows = list(session.scalars(select(Outbox).where(
                         Outbox.status.in_(('pending', 'processing')), Outbox.available_at <= now)
-                        .order_by(Outbox.id).limit(limit).with_for_update(skip_locked=True)))
+                        .order_by(priority, Outbox.available_at, Outbox.id)
+                        .limit(limit).with_for_update(skip_locked=True)))
             for row in rows:
                 row.status = 'processing'
                 row.attempts += 1
                 row.available_at = now + timedelta(seconds=self.outbox_lease_seconds)
                 row.lease_token = str(uuid4())
             return [dto(row) for row in rows]
+
+    def _maybe_auto_refund_delivery(self, session, row):
+        order = session.scalar(select(Order).where(
+            Order.id == row.payload.get('order_id')).with_for_update())
+        email_count = row.payload.get('email_count')
+        if (order is None or row.payload.get('user_id') != order.user_id
+                or type(email_count) is not int or not 0 < email_count <= order.quantity):
+            return
+        if self._email_failure_refund_eligible(session, row, order):
+            if order.status == 'refunded':
+                return
+            doc_delivered = session.scalar(select(Outbox.id).where(
+                Outbox.topic == 'telegram_document',
+                Outbox.payload['order_id'].as_string() == order.id,
+                Outbox.status == 'done').limit(1)) is not None
+            if doc_delivered:
+                return
+            reference = f'delivery-refund:{order.id}:{row.id}'
+            if session.scalar(select(Ledger).where(Ledger.reference == reference)) is not None:
+                return
+            already_refunded = int(session.scalar(select(func.coalesce(func.sum(Ledger.delta_units), 0)).where(
+                Ledger.reference.like(f'delivery-refund:{order.id}:%'),
+                Ledger.delta_units > 0)) or 0)
+            refund_amount = min(email_count * order.price_units, max(0, order.total_units - already_refunded))
+            if refund_amount > 0:
+                user = self._user(session, order.user_id, True)
+                self._ledger(session, user, refund_amount, reference,
+                             'Automatic refund for undelivered email', 'system:delivery')
+        else:
+            user = self._user(session, order.user_id, True)
+            self._enqueue(session, 'telegram_delivery_failure', {
+                'order_id': order.id, 'user_id': user.id,
+                'failed_emails': email_count, 'refund_units': 0,
+                'refund_applied': False, 'review_required': order.status != 'delivered',
+                'balance_units': user.balance_units},
+                f'telegram_delivery_failure:{order.id}:part:{row.id}')
+
+    def _apply_delivery_kind_payload(self, session, row, delivery_kind, email_count, refund_eligible):
+        if row.topic != 'telegram_text':
+            raise DomainError('Invalid delivery part type')
+        row.payload = {**row.payload, 'delivery_kind': delivery_kind}
+        if delivery_kind == 'email':
+            eligible = refund_eligible
+            if eligible is None:
+                order_for_email = session.get(Order, row.payload.get('order_id'))
+                eligible = bool(order_for_email and self._email_failure_refund_eligible(
+                    session, row, order_for_email))
+            row.payload = {**row.payload, 'email_count': email_count, 'refund_eligible': eligible}
 
     def finish_outbox(self, id, success, error='', retry_seconds=30, lease_token=None,
                       permanent_failure=False, delivery_kind='', email_count=None,
@@ -1239,49 +1588,18 @@ class AppService:
                                  .execution_options(populate_existing=True))
             if row is None:
                 raise DomainError('Notification not found')
-            if row.status == 'done':
-                return False
             if (row.status != 'processing' or not lease_token or row.lease_token != lease_token
                     or aware(row.available_at) <= utcnow()):
                 return False
             if delivery_kind:
-                if row.topic != 'telegram_text':
-                    raise DomainError('Invalid delivery part type')
-                row.payload = {**row.payload, 'delivery_kind': delivery_kind}
-                if delivery_kind == 'email':
-                    row.payload = {**row.payload, 'email_count': email_count}
-                    eligible = refund_eligible
-                    if eligible is None:
-                        order_for_email = session.get(Order, row.payload.get('order_id'))
-                        eligible = bool(order_for_email and self._email_failure_refund_eligible(
-                            session, row, order_for_email))
-                    row.payload = {**row.payload, 'refund_eligible': eligible}
+                self._apply_delivery_kind_payload(session, row, delivery_kind, email_count, refund_eligible)
             row.status = 'done' if success else ('failed' if permanent_failure else 'pending')
             row.lease_token = None
             row.last_error = '' if success else (
                 'Delivery permanently rejected' if permanent_failure else 'Delivery failed; retry scheduled')
             row.available_at = utcnow() + timedelta(seconds=max(0, min(retry_seconds, 86400)))
-            if (permanent_failure and row.topic == 'telegram_text'
-                    and row.payload.get('delivery_kind') == 'email'):
-                order = session.scalar(select(Order).where(
-                    Order.id == row.payload.get('order_id')).with_for_update())
-                email_count = row.payload.get('email_count')
-                if (order is not None and row.payload.get('user_id') == order.user_id
-                        and type(email_count) is int and 0 < email_count <= order.quantity):
-                    if self._email_failure_refund_eligible(session, row, order):
-                        reference = f'delivery-refund:{order.id}:{row.id}'
-                        if session.scalar(select(Ledger).where(Ledger.reference == reference)) is None:
-                            user = self._user(session, order.user_id, True)
-                            self._ledger(session, user, email_count * order.price_units, reference,
-                                         'Automatic refund for undelivered email', 'system:delivery')
-                    else:
-                        user = self._user(session, order.user_id, True)
-                        self._enqueue(session, 'telegram_delivery_failure', {
-                            'order_id': order.id, 'user_id': user.id,
-                            'failed_emails': email_count, 'refund_units': 0,
-                            'refund_applied': False, 'review_required': order.status != 'delivered',
-                            'balance_units': user.balance_units},
-                            f'telegram_delivery_failure:{order.id}:part:{row.id}')
+            if permanent_failure and row.topic == 'telegram_text' and row.payload.get('delivery_kind') == 'email':
+                self._maybe_auto_refund_delivery(session, row)
             if row.topic in ('telegram_order', 'telegram_text', 'telegram_document'):
                 session.flush()
                 self._finalize_order_delivery(session, row.payload.get('order_id'))

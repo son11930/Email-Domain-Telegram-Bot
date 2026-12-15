@@ -1,5 +1,28 @@
 # Project Plan
 
+## งานติดตาม: แก้ไขผลตรวจ Security & Bug Audit รอบใหญ่ 4 มุมมอง (`/swarm`)
+
+- สถานะ: แก้ไขครบ 100%, ผ่าน code & security review (0 CRITICAL / 0 HIGH / 0 MEDIUM ค้าง) และทดสอบครบแล้ว (2026-12-15) — 323 passed, 9 PostgreSQL integration tests skipped (ต้องใช้ `TEST_DATABASE_URL`), 0 failed, coverage 87% (รวม 55 TDD regression tests ใหม่ใน `tests/test_audit_core_db.py`, `tests/test_audit_bot_workers.py`, `tests/test_audit_web_ops.py`), Ruff 0 errors, `git diff --check` ผ่าน; กำลัง commit, push และ deploy ขึ้น VPS
+- เป้าหมาย: ปิดช่องโหว่ความปลอดภัย บั๊กการเงิน/เครดิต deadlocks, head-of-line starvation, full-table OOM และปรับปรุงความทนทานของ runtime/deployment ให้ครบทั้งระบบ โดยคง 100% ของ regression tests เดิมให้ผ่านทั้งหมด
+- แผนการแก้ไขตามกลุ่มงาน:
+  1. **Core & Database (`core-db`)**:
+     - **Schema & Migrations (`models.py`, `db.py`, `migrations/20261215_multi_platform_and_gateway.sql`)**: เพิ่มคอลัมน์ `guest_quantity`, `locked_price_units`, `guest_token_hash`, `fulfillment_status` บน `gateway_topups` (พร้อม idempotent `ALTER TABLE` ใน `init_db` และ migration), ลบ `index=True` ซ้ำบน unique columns และแก้ `init_db` ให้สร้าง `CREATE UNIQUE INDEX` (M4), เพิ่ม `CHECK` constraints บน `orders` และ `gateway_topups` (M7), เพิ่ม composite indexes `(status, expires_at)` และ `(status, available_at)` (L3), เพิ่ม `ENABLE ROW LEVEL SECURITY` และ `REVOKE ALL` บน `gateway_topups` ใน migration (H8)
+     - **Delivery Refund & Double-Refund Guards (`core.py`)**: กัน double-dip ใน `finish_outbox` หาก `telegram_document` ส่งสำเร็จแล้ว (C1), กัน double/over-refund ใน `refund_order` และ cap ยอด `delivery-refund` รวมไม่เกิน `order.total_units` (C2), บันทึก `delivered_at` สำหรับ `delivery_review` ที่มีเมลส่งสำเร็จบางส่วน (M3)
+     - **Cross-Platform Isolation (`core.py`)**: ห้าม `ensure_user` ทับ `platform` เดิม, บังคับตรวจ `platform` ใน `purchase`/`create_gateway_topup`, จำกัดสิทธิ์ยกเว้นแจ้งเตือนแอดมินเฉพาะ `platform == 'telegram'` (C3)
+     - **Guest Checkout & Gateway/Bank Integrity (`core.py`)**: ล็อกราคา/จำนวนบน `GatewayTopup`, แจ้งเตือน Discord และตั้ง `fulfillment_status='needs_review'` เมื่อ auto-fulfill ล้มเหลว (C4), จัดลำดับ lock `User` ก่อน `BankTopup`/`GatewayTopup` (H7), เพิ่ม `expire_gateway_topups` และจำกัด `list_pending_gateway_topups` (H9), ห้ามทับ `row.order_ref` และคืน `balance_units` ล่าสุดหลัง auto-fulfill (H10), แปลง `IntegrityError` เป็น `DomainError` (M5)
+     - **Outbox Priority, Bounded Queries & Review (`core.py`)**: จัดลำดับ `claim_outbox` ให้ Telegram มาก่อน Discord (H1), เพิ่ม `limit`, `dashboard_feeds()`, `list_available_emails_by_ids()` (H6), รวม `BankPayment` ใน `list_payments()` และรองรับอนุมัติใน `review_payment()` พร้อม warning log (H11), เพิ่ม `release_slip_verification()` (H12), ทำให้ `summary()` เป็น read-only และแยก `failed`/`refunded` ออกจาก `total_sales_units` (M6), จำกัด resend สูงสุด 5 ครั้งต่อออเดอร์ (M13)
+  2. **Bot, Workers & Payment Pollers (`bot-workers`)**:
+     - แยก fault isolation ระหว่าง `PaymentPoller` และ `GatewayPaymentPoller` และจัดการ poison row / null `payerInfo` ใน Binance poller (C5)
+     - แก้ Discord backoff, permanent 4xx errors, max-attempts, Telegram non-terminal errors, skip summary เมื่อ failed, lease-loss logging (H1, H12, M11)
+     - แก้ `GatewayPaymentPoller` สำหรับ 404/410 และ terminal states, ตรวจ return status ของ `cancel_order`, คืนสล็อต SlipOK เมื่อเจอ error ชั่วคราว, ปิด FSM leaks / ช่องโหว่ legacy topup / QR fallback (H9, H11, H12, M12, M13)
+     - อุดช่องโหว่ redaction และ config validation (M10)
+  3. **Web, Store API, Templates & Deployment (`web-ops`)**:
+     - บังคับตรวจ `platform == 'web'` บน Store API, แก้ guest checkout IP validation / 409 conflict / per-order access token (C3, H2, M1, M2)
+     - เพิ่ม rate limiting บน Store API/Webhook, ป้องกัน lock/session race (`app.state.sessions`), แยก rate-limit bucket + LRU eviction และ `FORWARDED_ALLOW_IPS` (H3, H4, H5)
+     - เปลี่ยนหน้า Dashboard/Lists/Bulk Preview ให้ใช้ `dashboard_feeds()`, `limit`, `list_available_emails_by_ids()` (H6)
+     - จัดการ lifecycle ของ `httpx.AsyncClient` / engine shutdown, ASGI body-limit middleware, template `urlencode`, CSP/HSTS/Nginx/Docker/systemd/`.env.example` hygiene (M8, M9, M14, L1, L2, L4, L5)
+- การตรวจสอบ: เขียน regression tests แบบ TDD ก่อนแก้โค้ดทุกกลุ่ม, รัน `pytest` (coverage >= 80% และ existing tests ผ่าน 100%), `ruff check`, `git diff --check` และบันทึกใน `CHANGELOG.md`
+
 ## งานติดตาม: แก้สัญญาเชื่อมต่อ Payment Gateway กลาง (โหมดจำนวนเต็มบาท บวกเพิ่มเท่านั้นเมื่อยอดชน)
 
 - สถานะ: แก้โค้ด ผ่าน code & security review และทดสอบครบแล้ว (2026-12-15); รอคำยืนยันก่อน commit/push — 268 tests ผ่าน, 9 PostgreSQL integration tests ข้ามเพราะไม่มี `TEST_DATABASE_URL`, coverage 85%, Ruff 0 errors, `git diff --check` ผ่าน

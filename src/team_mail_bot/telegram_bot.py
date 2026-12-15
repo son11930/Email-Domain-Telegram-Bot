@@ -16,6 +16,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -77,6 +78,27 @@ def parse_whole_baht(value: str | int | Decimal) -> int:
     if not dec.is_finite() or dec < 1 or dec > 100_000 or dec != dec.to_integral_value():
         raise DomainError(err)
     return int(dec)
+
+
+def _normalize_slip_filename(filename: str) -> str | None:
+    if (not isinstance(filename, str) or not filename or filename.startswith('.')
+            or '..' in filename or '/' in filename or '\\' in filename or '.' not in filename):
+        return None
+    ext = filename.rsplit('.', 1)[-1].lower()
+    if ext not in {'png', 'jpg', 'jpeg', 'jfif', 'webp'}:
+        return None
+    if len(filename) <= 100 and re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]*', filename):
+        return filename
+    return f'slip.{ext}'
+
+
+def _slipok_user_message(code: int | None) -> str:
+    return {
+        1010: 'ธนาคารยังส่งข้อมูลสลิปมาไม่ถึง (ล่าช้าชั่วคราว) กรุณารอสักครู่แล้วส่งสลิปเดิมใหม่อีกครั้ง',
+        1012: 'สลิปนี้ถูกใช้ไปแล้ว ระบบไม่สามารถเติมเครดิตซ้ำได้',
+        1013: 'ยอดเงินในสลิปไม่ตรงกับยอดที่ระบบกำหนด กรุณาตรวจสอบหรือติดต่อเจ้าของเป็นการส่วนตัว',
+        1014: 'บัญชีผู้รับในสลิปไม่ตรงกับบัญชีของระบบ กรุณาตรวจสอบหรือติดต่อเจ้าของเป็นการส่วนตัว',
+    }.get(code, 'ตรวจสลิปไม่สำเร็จ จึงยังไม่เติมเครดิต กรุณาติดต่อเจ้าของเป็นการส่วนตัว')
 
 
 def _parse_gateway_iso(raw: object, fallback_minutes: int | None = None) -> datetime | None:
@@ -167,6 +189,17 @@ class TelegramController:
     def is_admin(self, user_id: int) -> bool:
         return user_id == self.settings.owner_id or user_id in self.settings.admin_ids
 
+    def _binance_enabled(self) -> bool:
+        return bool(getattr(self.settings, 'binance_configured', True))
+
+    async def _compensate_cancel_gateway_order(self, gateway_order_id: str) -> None:
+        if self.gateway is None or not gateway_order_id:
+            return
+        try:
+            await asyncio.to_thread(self.gateway.cancel_order, gateway_order_id)
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup on failed local persistence.
+            LOG.warning('Compensating gateway cancel failed for %s (%s)', gateway_order_id, type(exc).__name__)
+
     async def call(self, method: str, *args, **kwargs):
         return await asyncio.to_thread(getattr(self.service, method), *args, **kwargs)
 
@@ -206,6 +239,9 @@ class TelegramController:
             if current == 'bulk':
                 return await self.bulk_preview(message, state, text, user_id)
             if current == 'topup':
+                if not self._binance_enabled():
+                    await state.clear()
+                    return await self.say(message, 'ระบบ Binance Pay ยังไม่เปิดใช้งาน กรุณาเลือกวิธีเติมเครดิตใหม่')
                 amount = parse_amount(text, decimals=2)
                 return await self.topup(message, user_id, amount, state)
             if current == 'bank_topup_amount':
@@ -257,7 +293,10 @@ class TelegramController:
             return await callback.answer('ใช้ในแชทส่วนตัวเท่านั้น', show_alert=True)
         user_id = callback.from_user.id
         action = callback.data or ''
-        await callback.answer()
+        try:
+            await callback.answer()
+        except TelegramBadRequest:
+            pass
         try:
             if action.startswith(('admin:', 'confirm:')) and not self.is_admin(user_id):
                 return await self.say(message, 'เฉพาะแอดมินเท่านั้น')
@@ -273,14 +312,16 @@ class TelegramController:
                 return await self.confirm_bulk(message, state, action, user_id)
             if action in ('bulk', 'topup'):
                 await state.clear()
-                await state.set_state(action)
                 if action == 'bulk':
+                    await state.set_state('bulk')
                     return await self.say(message, f'พิมพ์จำนวนเมล (1–{self.settings.max_order_quantity})')
                 if self.gateway is not None and getattr(self.settings, 'payment_gateway_configured', True):
                     return await self.say(message, 'เลือกวิธีเติมเครดิต', keyboard(
                         [('🏦 โอนเงิน QR พร้อมเพย์ (อัตโนมัติ)', 'method:gw_bank')],
                         [('💎 เติม USDT (BEP20 อัตโนมัติ)', 'method:gw_usdt')],
                         [('ยกเลิก', 'menu')]))
+                if self._binance_enabled():
+                    await state.set_state('topup')
                 return await self.say(message, 'เลือกวิธีเติมเครดิต', keyboard(
                     [('Binance Pay / UID', 'method:binance'), ('โอนธนาคาร / ส่งสลิป', 'method:bank')],
                     [('ยกเลิก', 'menu')]))
@@ -321,6 +362,9 @@ class TelegramController:
             if action.startswith('gwcancel:'):
                 return await self.gateway_cancel_topup(message, user_id, action[9:], state)
             if action == 'method:binance':
+                if not self._binance_enabled():
+                    await state.clear()
+                    return await self.say(message, 'ระบบ Binance Pay ยังไม่เปิดใช้งาน กรุณาเลือกวิธีเติมเครดิตอื่น')
                 await state.clear()
                 await state.set_state('topup')
                 return await self.say(message, 'เลือกยอด USDT หรือพิมพ์ยอดไม่เกิน 2 ทศนิยม', keyboard(
@@ -333,6 +377,9 @@ class TelegramController:
                 await state.set_state('bank_topup_amount')
                 return await self.say(message, 'พิมพ์ยอดเงินบาทที่ต้องการเติม (ขั้นต่ำ 150 บาท, ไม่เกิน 10,000 บาท)')
             if action.startswith('fund:'):
+                if not self._binance_enabled():
+                    await state.clear()
+                    return await self.say(message, 'ระบบ Binance Pay ยังไม่เปิดใช้งาน กรุณาเลือกวิธีเติมเครดิตอื่น')
                 return await self.topup(message, user_id, parse_amount(action[5:], decimals=2), state)
             if action.startswith('cancel:'):
                 await self.call('cancel_topup', user_id, action[7:])
@@ -380,11 +427,13 @@ class TelegramController:
         data = await state.get_data()
         if not data.get('nonce') or action != f'buy:{data["nonce"]}':
             return await self.say(message, 'ปุ่มหมดอายุ กรุณาเลือกรายการใหม่')
+        await state.set_state(None)
         await self.buy(message, user_id, data['quantity'], f'tg:{user_id}:{data["nonce"]}', data['price'])
 
     async def buy(self, message, user_id, quantity, key, price):
         order = await self.call('purchase', user_id, quantity, key,
-                                expected_price_units=price, include_emails=False)
+                                expected_price_units=price, include_emails=False,
+                                platform='telegram')
         if order.get('idempotent_replay'):
             status = web_order_status(order.get('status'))
             await self.say(message,
@@ -407,18 +456,22 @@ class TelegramController:
             user_id=user_id, payment_method='BANK_TRANSFER', order_type='CREDIT_TOPUP',
             amount_baht=baht_int, description=f'Telegram topup {user_id}', order_ref=order_ref,
         )
-        unique_str = str(order.get('uniqueAmountBaht') or order.get('baseAmountBaht') or baht_int)
-        unique_satang = int((Decimal(unique_str) * 100).to_integral_value())
-        rate_satang = await self.call('get_bank_rate_satang')
-        credited_units = bank_satang_to_units(unique_satang, rate_satang)
-        expires_at = _parse_gateway_iso(order.get('expires_at'), fallback_minutes=10)
-        final_ref = str(order.get('order_ref') or order_ref)
-        topup = await self.call(
-            'create_gateway_topup', user_id, gateway_order_id=str(order['id']),
-            order_ref=final_ref, payment_method='BANK_TRANSFER', currency='THB',
-            amount_satang=unique_satang, credited_units=credited_units,
-            expires_at=expires_at, platform='telegram',
-        )
+        try:
+            unique_str = str(order.get('uniqueAmountBaht') or order.get('baseAmountBaht') or baht_int)
+            unique_satang = int((Decimal(unique_str) * 100).to_integral_value())
+            rate_satang = await self.call('get_bank_rate_satang')
+            credited_units = bank_satang_to_units(unique_satang, rate_satang)
+            expires_at = _parse_gateway_iso(order.get('expires_at'), fallback_minutes=10)
+            final_ref = str(order.get('order_ref') or order_ref)
+            topup = await self.call(
+                'create_gateway_topup', user_id, gateway_order_id=str(order['id']),
+                order_ref=final_ref, payment_method='BANK_TRANSFER', currency='THB',
+                amount_satang=unique_satang, credited_units=credited_units,
+                expires_at=expires_at, platform='telegram',
+            )
+        except Exception:
+            await self._compensate_cancel_gateway_order(str(order.get('id') or ''))
+            raise
         await state.clear()
         shown_satang = topup['amount_satang'] if topup.get('amount_satang') is not None else unique_satang
         text = _build_bank_qr_caption(
@@ -431,12 +484,16 @@ class TelegramController:
         )
         data_url = str(order.get('qrDataUrl') or '')
         if data_url and hasattr(message, 'answer_photo'):
-            png_bytes = base64.b64decode(data_url.split('base64,', 1)[-1])
-            await message.answer_photo(
-                BufferedInputFile(png_bytes, filename='promptpay-qr.png'),
-                caption=text, reply_markup=markup, parse_mode='HTML',
-            )
-            return
+            try:
+                raw_b64 = ''.join(data_url.split('base64,', 1)[-1].split())
+                png_bytes = base64.b64decode(raw_b64, validate=True)
+                await message.answer_photo(
+                    BufferedInputFile(png_bytes, filename='promptpay-qr.png'),
+                    caption=text, reply_markup=markup, parse_mode='HTML',
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - fall back to text instructions if QR fails.
+                LOG.warning('PromptPay QR photo delivery failed (%s); falling back to text', type(exc).__name__)
         await message.answer(text, reply_markup=markup, parse_mode='HTML')
 
     async def gateway_usdt_topup(self, message, user_id, amount_usdt: Decimal, state):
@@ -450,18 +507,25 @@ class TelegramController:
             user_id=user_id, payment_method='USDT_BEP20', order_type='CREDIT_TOPUP',
             amount_usdt=float(amount_usdt), description=f'Telegram USDT topup {user_id}', order_ref=order_ref,
         )
-        unique_str = str(order.get('uniqueAmountUsdt') or amount_usdt)
-        unique_units = int((Decimal(unique_str) * UNITS).to_integral_value())
-        expires_at = _parse_gateway_iso(order.get('expires_at'), fallback_minutes=15)
-        final_ref = str(order.get('order_ref') or order_ref)
-        topup = await self.call(
-            'create_gateway_topup', user_id, gateway_order_id=str(order['id']),
-            order_ref=final_ref, payment_method='USDT_BEP20', currency='USDT',
-            amount_units=unique_units, credited_units=unique_units,
-            expires_at=expires_at, platform='telegram',
-        )
+        wallet = str(order.get('walletAddress') or order.get('qr_payload') or '').strip()
+        if not wallet:
+            await self._compensate_cancel_gateway_order(str(order.get('id') or ''))
+            raise PaymentGatewayError('Payment gateway did not return a USDT wallet address')
+        try:
+            unique_str = str(order.get('uniqueAmountUsdt') or amount_usdt)
+            unique_units = int((Decimal(unique_str) * UNITS).to_integral_value())
+            expires_at = _parse_gateway_iso(order.get('expires_at'), fallback_minutes=15)
+            final_ref = str(order.get('order_ref') or order_ref)
+            topup = await self.call(
+                'create_gateway_topup', user_id, gateway_order_id=str(order['id']),
+                order_ref=final_ref, payment_method='USDT_BEP20', currency='USDT',
+                amount_units=unique_units, credited_units=unique_units,
+                expires_at=expires_at, platform='telegram',
+            )
+        except Exception:
+            await self._compensate_cancel_gateway_order(str(order.get('id') or ''))
+            raise
         await state.clear()
-        wallet = str(order.get('walletAddress') or order.get('qr_payload') or '')
         shown_exp = _parse_gateway_iso(topup.get('expires_at'), fallback_minutes=15)
         exp_thai = shown_exp.astimezone(ZoneInfo('Asia/Bangkok')).strftime('%H:%M น. เวลาไทย')
         text = (
@@ -480,15 +544,17 @@ class TelegramController:
         await message.answer(text, reply_markup=markup, parse_mode='HTML')
 
     async def gateway_cancel_topup(self, message, user_id, gateway_order_id, state):
+        if self.gateway is None:
+            return await self.say(message, 'ระบบ Payment Gateway ยังไม่พร้อมใช้งาน')
         topup = await self.call('get_user_gateway_topup', user_id, gateway_order_id)
         if topup['status'] == 'paid':
             await state.clear()
             return await self.say(message, 'รายการนี้ชำระเงินและเติมเครดิตเรียบร้อยแล้ว ไม่สามารถยกเลิกได้',
                                   keyboard([('เมนูหลัก', 'menu')]))
         local_status = 'cancelled'
-        if self.gateway is not None and topup['status'] == 'pending':
+        if topup['status'] == 'pending':
             try:
-                await asyncio.to_thread(self.gateway.cancel_order, gateway_order_id)
+                cancelled = await asyncio.to_thread(self.gateway.cancel_order, gateway_order_id)
             except PaymentGatewayError:
                 order = await asyncio.to_thread(self.gateway.get_order_status, gateway_order_id)
                 remote_status = str(order.get('status', '')).upper()
@@ -498,6 +564,14 @@ class TelegramController:
                 if remote_status not in ('CANCELLED', 'EXPIRED'):
                     raise PaymentGatewayError('Gateway order is still pending; retry cancel') from None
                 local_status = remote_status.lower()
+            else:
+                if isinstance(cancelled, dict):
+                    cancel_status = str(cancelled.get('status', '')).upper()
+                    if cancel_status == 'PAID':
+                        await state.clear()
+                        return await self.gateway_check_status(message, user_id, gateway_order_id)
+                    if cancel_status == 'EXPIRED':
+                        local_status = 'expired'
         await self.call('mark_gateway_topup_status', gateway_order_id, local_status, user_id=user_id)
         await state.clear()
         await self.say(message, 'ยกเลิกคำขอแล้ว หากโอนแล้วกรุณาติดต่อแอดมิน')
@@ -581,8 +655,8 @@ class TelegramController:
             declared_size = getattr(photo[-1], 'file_size', None)
             filename = 'telegram-slip.jpg'
         elif document:
-            filename = getattr(document, 'file_name', '') or ''
-            if not filename.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
+            filename = _normalize_slip_filename(getattr(document, 'file_name', '') or '')
+            if filename is None:
                 return await self.say(message, 'ส่งได้เฉพาะไฟล์ภาพสลิป PNG, JPG หรือ WEBP')
             file_id = document.file_id
             declared_size = getattr(document, 'file_size', None)
@@ -590,9 +664,11 @@ class TelegramController:
             return await self.say(message, 'กรุณาส่งรูปสลิปเป็นภาพหรือไฟล์ภาพ')
         if declared_size is not None and (declared_size < 12 or declared_size > MAX_IMAGE_BYTES):
             return await self.say(message, 'ไฟล์ภาพต้องมีขนาดไม่เกิน 500 KB')
+        reserved_sha: str | None = None
         try:
             request = await self.call('get_bank_topup', user_id, topup_id)
             if request['status'] not in ('pending', 'failed'):
+                await state.clear()
                 return await self.say(message, 'คำขอนี้ถูกใช้หรือยกเลิกแล้ว กรุณาติดต่อเจ้าของหากโอนเงินแล้ว')
             bot_file = await message.bot.get_file(file_id)
             destination = BoundedBytesIO()
@@ -601,7 +677,9 @@ class TelegramController:
             if len(image) > MAX_IMAGE_BYTES:
                 return await self.say(message, 'ไฟล์ภาพต้องมีขนาดไม่เกิน 500 KB')
             self.slipok.validate_image(image, filename)
-            await self.call('reserve_slip_verification', user_id, hashlib.sha256(image).hexdigest())
+            image_sha256 = hashlib.sha256(image).hexdigest()
+            await self.call('reserve_slip_verification', user_id, image_sha256)
+            reserved_sha = image_sha256
             verified = await asyncio.to_thread(self.slipok.verify_slip, image, filename,
                                                Decimal(request['expected_satang']) / 100)
             satang = int(verified['amount'] * 100)
@@ -613,8 +691,13 @@ class TelegramController:
             return await self.say(message, 'ตรวจสลิปได้แต่ข้อมูลไม่ตรงหรือหมดเวลา จึงยังไม่เติมเครดิต กรุณาติดต่อเจ้าของเป็นการส่วนตัว')
         except (ValueError, DomainError) as exc:
             return await self.report(message, exc)
-        except SlipOKError:
-            return await self.say(message, 'ตรวจสลิปไม่สำเร็จ จึงยังไม่เติมเครดิต กรุณาติดต่อเจ้าของเป็นการส่วนตัว')
+        except SlipOKError as exc:
+            if reserved_sha and exc.code in (None, 1010) and hasattr(self.service, 'release_slip_verification'):
+                try:
+                    await self.call('release_slip_verification', user_id, reserved_sha)
+                except Exception:  # noqa: BLE001 - best-effort release must not mask user reply.
+                    LOG.warning('Failed to release slip verification reservation')
+            return await self.say(message, _slipok_user_message(exc.code))
 
     async def history(self, message, user_id):
         data = await self.call('history', user_id)

@@ -7,12 +7,12 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 
 
-def _integer(env: Mapping[str, str], name: str, default: int, minimum: int = 1) -> int:
+def _integer(env: Mapping[str, str], name: str, default: int, minimum: int = 1, maximum: int | None = None) -> int:
     try:
         value = int(env.get(name, str(default)))
     except (ValueError, TypeError):
         raise ValueError(f"Invalid {name}") from None
-    if value < minimum:
+    if value < minimum or (maximum is not None and value > maximum):
         raise ValueError(f"Invalid {name}")
     return value
 
@@ -29,7 +29,21 @@ def _ids(raw: str) -> frozenset[int]:
 
 def _parse_allowed_hosts(env: Mapping[str, str], default_host: str) -> tuple[str, ...]:
     configured = [v.strip() for v in env.get("ALLOWED_HOSTS", default_host).split(",") if v.strip()]
+    if any(host == "*" for host in configured):
+        raise ValueError("ALLOWED_HOSTS cannot contain '*'")
     return tuple(dict.fromkeys([*configured, "127.0.0.1", "localhost"]))
+
+
+def _validate_origin_url(url: str, name: str, *, allow_localhost_http: bool = False) -> str:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError(f"{name} requires a valid hostname")
+    if parsed.scheme == "https":
+        return url
+    if allow_localhost_http and parsed.scheme == "http" and host in {"localhost", "127.0.0.1"}:
+        return url
+    raise ValueError(f"{name} requires HTTPS" + (" or localhost HTTP" if allow_localhost_http else ""))
 
 
 @dataclass(frozen=True)
@@ -99,61 +113,59 @@ class Settings:
             price_units = int(scaled)
         except (InvalidOperation, ValueError, OverflowError):
             raise ValueError("Invalid PRICE_CREDITS") from None
-        public_url = env.get("PUBLIC_BASE_URL", "http://localhost:8001").rstrip("/")
+        public_url = env.get("PUBLIC_BASE_URL", "http://localhost:8001").strip().rstrip("/")
+        _validate_origin_url(public_url, "PUBLIC_BASE_URL", allow_localhost_http=True)
         parsed = urlparse(public_url)
-        if parsed.scheme != "https" and not (
-            parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1"}
-        ):
-            raise ValueError("PUBLIC_BASE_URL requires HTTPS")
-        binance_url = env.get("BINANCE_BASE_URL", "https://api.binance.com").rstrip("/")
+        binance_url = env.get("BINANCE_BASE_URL", "https://api.binance.com").strip().rstrip("/")
         if binance_url not in {"https://api.binance.com"}:
             raise ValueError("BINANCE_BASE_URL must be the official API origin")
         gateway_url = env.get("PAYMENT_GATEWAY_URL", "").strip().rstrip("/")
         if gateway_url:
-            gw_parsed = urlparse(gateway_url)
-            if gw_parsed.scheme != "https" and not (
-                gw_parsed.scheme == "http" and gw_parsed.hostname in {"localhost", "127.0.0.1"}
-            ):
-                raise ValueError("PAYMENT_GATEWAY_URL requires HTTPS or localhost HTTP")
+            _validate_origin_url(gateway_url, "PAYMENT_GATEWAY_URL", allow_localhost_http=True)
+        callback_url = env.get("PAYMENT_GATEWAY_CALLBACK_URL", "").strip()
+        if callback_url:
+            _validate_origin_url(callback_url, "PAYMENT_GATEWAY_CALLBACK_URL", allow_localhost_http=True)
         return cls(
-            database_url=env.get("DATABASE_URL", ""),
-            telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", ""),
+            database_url=env.get("DATABASE_URL", "").strip(),
+            telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", "").strip(),
             owner_id=owner_id, admin_ids=frozenset(admins),
-            binance_api_key=env.get("BINANCE_API_KEY", ""),
-            binance_api_secret=env.get("BINANCE_API_SECRET", ""),
-            binance_receiver_id=env.get("BINANCE_RECEIVER_ID", ""),
+            binance_api_key=env.get("BINANCE_API_KEY", "").strip(),
+            binance_api_secret=env.get("BINANCE_API_SECRET", "").strip(),
+            binance_receiver_id=env.get("BINANCE_RECEIVER_ID", "").strip(),
             binance_base_url=binance_url,
             bank_name=env.get("BANK_NAME", "").strip(),
-            bank_account_name=env.get("BANK_ACCOUNT_NAME", ""),
-            bank_account_number=env.get("BANK_ACCOUNT_NUMBER", ""),
-            slipok_api_key=env.get("SLIPOK_API_KEY", ""),
-            slipok_branch_id=env.get("SLIPOK_BRANCH_ID", ""),
+            bank_account_name=env.get("BANK_ACCOUNT_NAME", "").strip(),
+            bank_account_number=env.get("BANK_ACCOUNT_NUMBER", "").strip(),
+            slipok_api_key=env.get("SLIPOK_API_KEY", "").strip(),
+            slipok_branch_id=env.get("SLIPOK_BRANCH_ID", "").strip(),
             payment_gateway_url=gateway_url,
-            payment_gateway_api_key=env.get("PAYMENT_GATEWAY_API_KEY", ""),
+            payment_gateway_api_key=env.get("PAYMENT_GATEWAY_API_KEY", "").strip(),
             payment_gateway_source=env.get("PAYMENT_GATEWAY_SOURCE", "TEAM_MAIL").strip() or "TEAM_MAIL",
-            payment_gateway_callback_url=env.get("PAYMENT_GATEWAY_CALLBACK_URL", "").strip(),
-            payment_gateway_webhook_secret=env.get("PAYMENT_GATEWAY_WEBHOOK_SECRET", ""),
-            store_api_key=env.get("STORE_API_KEY", ""),
-            supabase_url=env.get("SUPABASE_URL", "").rstrip("/"),
-            supabase_publishable_key=env.get("SUPABASE_PUBLISHABLE_KEY", ""),
+            payment_gateway_callback_url=callback_url,
+            payment_gateway_webhook_secret=env.get("PAYMENT_GATEWAY_WEBHOOK_SECRET", "").strip(),
+            store_api_key=env.get("STORE_API_KEY", "").strip(),
+            supabase_url=env.get("SUPABASE_URL", "").strip().rstrip("/"),
+            supabase_publishable_key=env.get("SUPABASE_PUBLISHABLE_KEY", "").strip(),
             web_admin_subjects=frozenset(v.strip() for v in env.get("WEB_ADMIN_SUBJECTS", "").split(",") if v.strip()),
-            session_secret=env.get("SESSION_SECRET", ""),
+            session_secret=env.get("SESSION_SECRET", "").strip(),
             public_base_url=public_url,
             allowed_hosts=_parse_allowed_hosts(env, parsed.hostname or "localhost"),
-            discord_topup_webhook_url=env.get("DISCORD_TOPUP_WEBHOOK_URL", ""),
-            discord_order_webhook_url=env.get("DISCORD_ORDER_WEBHOOK_URL", ""),
+            discord_topup_webhook_url=env.get("DISCORD_TOPUP_WEBHOOK_URL", "").strip(),
+            discord_order_webhook_url=env.get("DISCORD_ORDER_WEBHOOK_URL", "").strip(),
             price_units=price_units, topup_precision=precision,
             topup_ttl_seconds=_integer(env, "TOPUP_TTL_SECONDS", 480),
             max_order_quantity=_integer(env, "MAX_ORDER_QUANTITY", 1000),
             poll_seconds=_integer(env, "POLL_SECONDS", 30),
             payment_lookback_seconds=_integer(env, "PAYMENT_LOOKBACK_SECONDS", 86400),
             outbox_poll_seconds=_integer(env, "OUTBOX_POLL_SECONDS", 2),
-            port=_integer(env, "PORT", 8001),
+            port=_integer(env, "PORT", 8001, minimum=1, maximum=65535),
         )
 
     def validate(self, command: str) -> None:
-        if not self.database_url.startswith(("postgresql://", "postgresql+psycopg://")):
+        if not self.database_url.strip().startswith(("postgresql://", "postgresql+psycopg://")):
             raise ValueError("DATABASE_URL must use external PostgreSQL")
+        if bool(self.payment_gateway_url.strip()) != bool(self.payment_gateway_api_key.strip()):
+            raise ValueError("PAYMENT_GATEWAY_URL and PAYMENT_GATEWAY_API_KEY must both be configured")
         required = {
             "bot": (self.telegram_bot_token, self.owner_id),
             "worker": (self.telegram_bot_token, self.discord_order_webhook_url,
@@ -162,9 +174,21 @@ class Settings:
             "web": (self.supabase_url, self.supabase_publishable_key,
                     self.web_admin_subjects, self.session_secret),
         }
-        if not all(required.get(command, (True,))):
+        items = required.get(command, (True,))
+        if not all((item.strip() if isinstance(item, str) else item) for item in items):
             raise ValueError(f"Missing configuration for {command}; see .env.example")
-        if command == "web" and len(self.session_secret) < 32:
-            raise ValueError("SESSION_SECRET must contain at least 32 random characters")
-        if self.supabase_url and urlparse(self.supabase_url).scheme != "https":
-            raise ValueError("SUPABASE_URL requires HTTPS")
+        if command == "web":
+            if len(self.session_secret.strip()) < 32:
+                raise ValueError("SESSION_SECRET must contain at least 32 random characters")
+            if self.store_api_key.strip() and len(self.store_api_key.strip()) < 16:
+                raise ValueError("STORE_API_KEY must contain at least 16 characters")
+            if self.payment_gateway_webhook_secret.strip() and len(self.payment_gateway_webhook_secret.strip()) < 16:
+                raise ValueError("PAYMENT_GATEWAY_WEBHOOK_SECRET must contain at least 16 characters")
+        if self.supabase_url.strip():
+            _validate_origin_url(self.supabase_url.strip(), "SUPABASE_URL")
+        for name, webhook_url in (
+            ("DISCORD_TOPUP_WEBHOOK_URL", self.discord_topup_webhook_url.strip()),
+            ("DISCORD_ORDER_WEBHOOK_URL", self.discord_order_webhook_url.strip()),
+        ):
+            if webhook_url:
+                _validate_origin_url(webhook_url, name)

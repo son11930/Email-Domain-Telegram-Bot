@@ -7,10 +7,26 @@ from decimal import Decimal
 from urllib.parse import urlparse
 
 import httpx
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramEntityTooLarge,
+    TelegramForbiddenError,
+    TelegramMigrateToChat,
+    TelegramNotFound,
+)
 from aiogram.types import BufferedInputFile
 
 LOG = logging.getLogger(__name__)
+PERMANENT_TELEGRAM_ERRORS = (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNotFound,
+    TelegramEntityTooLarge,
+    TelegramMigrateToChat,
+)
+PERMANENT_DISCORD_STATUSES = frozenset({400, 401, 403, 404})
+MAX_NON_EMAIL_ATTEMPTS = 12
+SKIP_AUX_DELIVERY_STATUSES = frozenset({'refunded', 'failed', 'partial_failed', 'delivery_review'})
 
 
 def credits(units: int) -> str:
@@ -40,9 +56,29 @@ def split_email_lines(emails: list[str], limit: int = 4000) -> list[str]:
 
 
 class DeliveryError(Exception):
-    def __init__(self, message: str, retry_seconds: int = 30):
+    def __init__(self, message: str, retry_seconds: int | None = None, *, permanent: bool = False):
         super().__init__(message)
         self.retry_seconds = retry_seconds
+        self.permanent = permanent
+
+
+def _retry_delay(exc: Exception, attempts: int) -> int:
+    explicit = getattr(exc, 'retry_seconds', None)
+    if explicit is None:
+        explicit = getattr(exc, 'retry_after', None)
+    if explicit is not None:
+        return max(1, min(3600, int(explicit)))
+    return min(3600, 2 ** min(attempts, 10) * 5)
+
+
+def _is_permanent_failure(job: dict, exc: Exception) -> bool:
+    if isinstance(exc, PERMANENT_TELEGRAM_ERRORS) or bool(getattr(exc, 'permanent', False)):
+        return True
+    is_email_job = (
+        job.get('topic') == 'telegram_order'
+        or (job.get('topic') == 'telegram_text' and job.get('payload', {}).get('delivery_kind') == 'email')
+    )
+    return not is_email_job and job.get('attempts', 0) >= MAX_NON_EMAIL_ATTEMPTS
 
 
 class DiscordNotifier:
@@ -88,6 +124,8 @@ class DiscordNotifier:
             except (ValueError, TypeError):
                 delay = 30
             raise DeliveryError('Discord rate limited', delay)
+        if response.status_code in PERMANENT_DISCORD_STATUSES:
+            raise DeliveryError('Discord delivery rejected', permanent=True)
         if not response.is_success:
             raise DeliveryError('Discord delivery failed')
 
@@ -118,20 +156,20 @@ class OutboxWorker:
         is_resend = (data.get('delivery_mode') == 'resend'
                      or job.get('dedupe_key', '').startswith('resend:'))
         if (is_resend and order.get('status') != 'delivered'
-                or not is_resend and order.get('status') in ('refunded', 'failed', 'partial_failed')):
+                or not is_resend and order.get('status') in SKIP_AUX_DELIVERY_STATUSES):
             return
         prefix = f"delivery:{job['id']}:"
         base = {'user_id': data['user_id'], 'order_id': data['order_id'],
                 'delivery_mode': 'resend' if is_resend else 'initial',
                 'refund_eligible': not is_resend}
-        if len(order['emails']) > 1:
-            await asyncio.to_thread(self.service.enqueue, 'telegram_document',
-                {**base, 'emails': order['emails']}, prefix + 'file')
         for index, part in enumerate(split_email_lines(order['emails'])):
             email_count = len(part.splitlines())
             await asyncio.to_thread(self.service.enqueue, 'telegram_text',
                 {**base, 'delivery_kind': 'email', 'email_count': email_count, 'text': part},
                 prefix + f'text:{index}')
+        if len(order['emails']) > 1:
+            await asyncio.to_thread(self.service.enqueue, 'telegram_document',
+                {**base, 'emails': order['emails']}, prefix + 'file')
         summary = (f"✅ รายการ {order['id']}\n"
                    f"หัก {credits(order['total_units'])} credit\n"
                    f"ยอดเหลือหลังรายการ {credits(order['balance_units'])} credit")
@@ -142,7 +180,10 @@ class OutboxWorker:
         topic, data = job['topic'], job['payload']
         if topic in {'telegram_text', 'telegram_document'}:
             order = await asyncio.to_thread(self.service.get_order, data['user_id'], data['order_id'])
-            if order.get('status') == 'refunded':
+            status = order.get('status')
+            if status == 'refunded':
+                return
+            if (topic == 'telegram_document' or data.get('delivery_kind') == 'summary') and status in SKIP_AUX_DELIVERY_STATUSES:
                 return
         if topic == 'telegram_order':
             await self._expand_order(job)
@@ -185,6 +226,25 @@ class OutboxWorker:
         else:
             raise DeliveryError('Unknown outbox topic', 3600)
 
+    async def _finish_job(self, job: dict, success: bool, *, error: str = '',
+                          retry_seconds: int = 30, permanent_failure: bool = False) -> None:
+        kwargs = {
+            'lease_token': job.get('lease_token'),
+            'delivery_kind': job['payload'].get('delivery_kind', ''),
+            'email_count': job['payload'].get('email_count'),
+            'refund_eligible': job['payload'].get('refund_eligible'),
+        }
+        if not success:
+            kwargs.update(error=error, retry_seconds=retry_seconds, permanent_failure=permanent_failure)
+        try:
+            finished = await asyncio.to_thread(self.service.finish_outbox, job['id'], success, **kwargs)
+        except Exception as finish_exc:  # noqa: BLE001 - isolate persistence errors from worker loop.
+            LOG.error('Outbox finish failed for job %s (%s)', job.get('id'), type(finish_exc).__name__)
+            return
+        if finished is False:
+            LOG.warning('Outbox lease expired before finish for job %s (topic=%s)',
+                        job.get('id'), job.get('topic'))
+
     async def run_once(self) -> int:
         # Claim just before delivery, rather than letting a serial batch's later
         # messages expire while preceding network requests are still in flight.
@@ -196,21 +256,12 @@ class OutboxWorker:
             except Exception as exc:  # noqa: BLE001 - persist only safe error class and retry.
                 # Never persist transport exceptions: Telegram tokens, webhook URLs
                 # and signed Binance queries may appear in their string form.
-                delay = getattr(exc, 'retry_seconds', getattr(exc, 'retry_after',
-                    min(3600, 2 ** min(job['attempts'], 10) * 5)))
-                await asyncio.to_thread(self.service.finish_outbox, job['id'], False,
-                                        error=type(exc).__name__, retry_seconds=int(delay),
-                                        lease_token=job.get('lease_token'),
-                                        delivery_kind=job['payload'].get('delivery_kind', ''),
-                                        email_count=job['payload'].get('email_count'),
-                                        refund_eligible=job['payload'].get('refund_eligible'),
-                                        permanent_failure=isinstance(
-                                            exc, (TelegramBadRequest, TelegramForbiddenError)))
+                delay = _retry_delay(exc, job.get('attempts', 1))
+                await self._finish_job(
+                    job, False, error=type(exc).__name__, retry_seconds=delay,
+                    permanent_failure=_is_permanent_failure(job, exc),
+                )
                 LOG.warning('Outbox delivery deferred: %s', type(exc).__name__)
             else:
-                await asyncio.to_thread(self.service.finish_outbox, job['id'], True,
-                                        lease_token=job.get('lease_token'),
-                                        delivery_kind=job['payload'].get('delivery_kind', ''),
-                                        email_count=job['payload'].get('email_count'),
-                                        refund_eligible=job['payload'].get('refund_eligible'))
+                await self._finish_job(job, True)
         return len(jobs)

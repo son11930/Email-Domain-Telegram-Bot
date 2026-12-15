@@ -9,5 +9,6 @@ esac
 
 project_dir="/opt/team-mail-bot"
 mkdir -p "$project_dir/logs"
+/usr/bin/screen -wipe >/dev/null 2>&1 || true
 exec /usr/bin/screen -D -mS "team-mail-$service_name" /bin/bash -lc \
   "cd '$project_dir' && exec .venv/bin/team-mail '$service_name' >> logs/'$service_name'.log 2>&1"

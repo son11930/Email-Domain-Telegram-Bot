@@ -51,7 +51,13 @@ class Order(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    __table_args__ = (Index('ix_orders_status_delivered_at', 'status', 'delivered_at'),)
+    __table_args__ = (
+        CheckConstraint('quantity > 0'),
+        CheckConstraint('price_units > 0'),
+        CheckConstraint('total_units > 0'),
+        CheckConstraint('balance_units >= 0'),
+        Index('ix_orders_status_delivered_at', 'status', 'delivered_at'),
+    )
 
 class OrderItem(Base):
     __tablename__ = 'order_items'
@@ -135,6 +141,7 @@ class SlipVerificationAttempt(Base):
 
 class Outbox(Base):
     __tablename__ = 'delivery_outbox'
+    __table_args__ = (Index('ix_delivery_outbox_status_available_at', 'status', 'available_at'),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     topic: Mapped[str] = mapped_column(String(60))
     payload: Mapped[dict] = mapped_column(JSON)
@@ -168,11 +175,14 @@ class GatewayTopup(Base):
     __tablename__ = 'gateway_topups'
     __table_args__ = (
         CheckConstraint('credited_units > 0'),
+        CheckConstraint('amount_units >= 0'),
+        CheckConstraint('amount_satang IS NULL OR amount_satang > 0'),
         Index('ix_gateway_topups_status_paid_at', 'status', 'paid_at'),
+        Index('ix_gateway_topups_status_expires_at', 'status', 'expires_at'),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    gateway_order_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
-    order_ref: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    gateway_order_id: Mapped[str] = mapped_column(String(128), unique=True)
+    order_ref: Mapped[str] = mapped_column(String(128), unique=True)
     user_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)
     platform: Mapped[str] = mapped_column(String(20), default='telegram', index=True)
     payment_method: Mapped[str] = mapped_column(String(30), default='BANK_TRANSFER')
@@ -180,6 +190,10 @@ class GatewayTopup(Base):
     amount_satang: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     amount_units: Mapped[int] = mapped_column(BigInteger, default=0)
     credited_units: Mapped[int] = mapped_column(BigInteger)
+    guest_quantity: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    locked_price_units: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    guest_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fulfillment_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default='pending', index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

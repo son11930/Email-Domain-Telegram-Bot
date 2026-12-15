@@ -22,6 +22,52 @@ def create_session_factory(database_url):
             connection.execute('PRAGMA foreign_keys=ON')
     return sessionmaker(engine, expire_on_commit=False)
 
+def _ensure_column(connection, dialect_name, table_name, existing_columns, column_name, column_ddl):
+    if column_name in existing_columns:
+        return False
+    if dialect_name == 'postgresql':
+        connection.execute(text(f'ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_ddl}'))
+    else:
+        connection.execute(text(f'ALTER TABLE {table_name} ADD COLUMN {column_name} {column_ddl}'))
+    return True
+
+
+def _apply_column_migrations(connection, dialect_name):
+    inspector = inspect(connection)
+    user_columns = {column['name'] for column in inspector.get_columns('users')}
+    _ensure_column(connection, dialect_name, 'users', user_columns, 'platform', "VARCHAR(20) NOT NULL DEFAULT 'telegram'")
+
+    order_columns = {column['name'] for column in inspector.get_columns('orders')}
+    _ensure_column(connection, dialect_name, 'orders', order_columns, 'platform', "VARCHAR(20) NOT NULL DEFAULT 'telegram'")
+    timestamp_type = 'TIMESTAMP WITH TIME ZONE' if dialect_name == 'postgresql' else 'DATETIME'
+    if _ensure_column(connection, dialect_name, 'orders', order_columns, 'delivered_at', timestamp_type):
+        connection.execute(text("UPDATE orders SET delivered_at = created_at "
+                                "WHERE status = 'delivered' AND delivered_at IS NULL"))
+
+    gw_columns = {column['name'] for column in inspector.get_columns('gateway_topups')}
+    for col_name, col_ddl in (
+        ('guest_quantity', 'INTEGER'),
+        ('locked_price_units', 'BIGINT'),
+        ('guest_token_hash', 'VARCHAR(64)'),
+        ('fulfillment_status', 'VARCHAR(30)'),
+    ):
+        _ensure_column(connection, dialect_name, 'gateway_topups', gw_columns, col_name, col_ddl)
+
+
+def _ensure_indexes(connection, engine):
+    for table in Base.metadata.sorted_tables:
+        for index in table.indexes:
+            if engine.dialect.name in ('postgresql', 'sqlite'):
+                quote = engine.dialect.identifier_preparer.quote
+                columns = ', '.join(quote(expression.name) for expression in index.expressions)
+                unique_sql = 'UNIQUE ' if index.unique else ''
+                connection.execute(text(
+                    f'CREATE {unique_sql}INDEX IF NOT EXISTS {quote(index.name)} '
+                    f'ON {quote(table.name)} ({columns})'))
+            else:
+                index.create(connection, checkfirst=True)
+
+
 def init_db(factory):
     engine = factory.kw['bind']
     with engine.begin() as connection:
@@ -35,35 +81,5 @@ def init_db(factory):
                 for role in roles:
                     quoted_role = engine.dialect.identifier_preparer.quote(role)
                     connection.execute(text(f'REVOKE ALL ON TABLE {name} FROM {quoted_role}'))
-        user_columns = {column['name'] for column in inspect(connection).get_columns('users')}
-        if 'platform' not in user_columns:
-            if engine.dialect.name == 'postgresql':
-                connection.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS platform VARCHAR(20) NOT NULL DEFAULT 'telegram'"))
-            else:
-                connection.execute(text("ALTER TABLE users ADD COLUMN platform VARCHAR(20) NOT NULL DEFAULT 'telegram'"))
-        order_columns = {column['name'] for column in inspect(connection).get_columns('orders')}
-        if 'platform' not in order_columns:
-            if engine.dialect.name == 'postgresql':
-                connection.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform VARCHAR(20) NOT NULL DEFAULT 'telegram'"))
-            else:
-                connection.execute(text("ALTER TABLE orders ADD COLUMN platform VARCHAR(20) NOT NULL DEFAULT 'telegram'"))
-        if 'delivered_at' not in order_columns:
-            timestamp_type = ('TIMESTAMP WITH TIME ZONE' if engine.dialect.name == 'postgresql'
-                              else 'DATETIME')
-            if engine.dialect.name == 'postgresql':
-                connection.execute(text('ALTER TABLE orders ADD COLUMN IF NOT EXISTS '
-                                        f'delivered_at {timestamp_type}'))
-            else:
-                connection.execute(text(f'ALTER TABLE orders ADD COLUMN delivered_at {timestamp_type}'))
-            connection.execute(text("UPDATE orders SET delivered_at = created_at "
-                                    "WHERE status = 'delivered' AND delivered_at IS NULL"))
-        for table in Base.metadata.sorted_tables:
-            for index in table.indexes:
-                if engine.dialect.name in ('postgresql', 'sqlite'):
-                    quote = engine.dialect.identifier_preparer.quote
-                    columns = ', '.join(quote(expression.name) for expression in index.expressions)
-                    connection.execute(text(
-                        f'CREATE INDEX IF NOT EXISTS {quote(index.name)} '
-                        f'ON {quote(table.name)} ({columns})'))
-                else:
-                    index.create(connection, checkfirst=True)
+        _apply_column_migrations(connection, engine.dialect.name)
+        _ensure_indexes(connection, engine)

@@ -8,6 +8,7 @@ case "$service_name" in
 esac
 
 session_name="team-mail-$service_name"
+/usr/bin/screen -wipe >/dev/null 2>&1 || true
 /usr/bin/screen -S "$session_name" -X stuff "$(printf '\003')" 2>/dev/null || exit 0
 
 for _ in {1..15}; do

@@ -200,6 +200,15 @@ class PaymentGatewayClient:
         return self._request("GET", "/rates", auth=False)
 
 
+def _is_past_expiry(raw_expires_at: object) -> bool:
+    if isinstance(raw_expires_at, datetime):
+        parsed = (raw_expires_at.replace(tzinfo=UTC) if raw_expires_at.tzinfo is None
+                  else raw_expires_at.astimezone(UTC))
+    else:
+        parsed = _parse_paid_at(raw_expires_at)
+    return parsed is not None and parsed <= datetime.now(UTC)
+
+
 class GatewayPaymentPoller:
     """Reconciles pending GatewayTopup rows against NethinatService_AutoPayment."""
 
@@ -208,7 +217,13 @@ class GatewayPaymentPoller:
         self.service = service
 
     def _reconcile_row(self, row: dict) -> bool:
-        order = self.client.get_order_status(row["gateway_order_id"])
+        try:
+            order = self.client.get_order_status(row["gateway_order_id"])
+        except PaymentGatewayError as exc:
+            if exc.status_code in (404, 410) and _is_past_expiry(row.get("expires_at")):
+                self.service.mark_gateway_topup_status(row["gateway_order_id"], "expired")
+                return True
+            raise
         status = str(order.get("status", "")).upper()
         if status == "PAID":
             self.service.complete_gateway_topup(
@@ -217,8 +232,9 @@ class GatewayPaymentPoller:
                 order_ref=order.get("order_ref"),
             )
             return True
-        if status in ("EXPIRED", "CANCELLED"):
-            self.service.mark_gateway_topup_status(row["gateway_order_id"], status.lower())
+        terminal = {"EXPIRED": "expired", "CANCELLED": "cancelled", "FAILED": "failed", "REFUNDED": "cancelled"}
+        if status in terminal:
+            self.service.mark_gateway_topup_status(row["gateway_order_id"], terminal[status])
             return True
         return False
 
@@ -230,5 +246,10 @@ class GatewayPaymentPoller:
                 if self._reconcile_row(row):
                     updated += 1
             except Exception as exc:  # noqa: BLE001 - isolate one failing order from others.
-                LOG.warning("Gateway top-up poll deferred (%s)", type(exc).__name__)
+                LOG.warning(
+                    "Gateway top-up poll deferred for %s (%s, status=%s)",
+                    row.get("gateway_order_id"),
+                    type(exc).__name__,
+                    getattr(exc, "status_code", None),
+                )
         return updated
