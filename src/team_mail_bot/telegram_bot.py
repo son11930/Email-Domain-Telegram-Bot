@@ -16,7 +16,13 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Router
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from .core import DomainError, bank_satang_to_units
 from .payment_gateway import PaymentGatewayError
@@ -58,6 +64,44 @@ def parse_amount(value: str, *, decimals: int = 8, signed: bool = False) -> int:
     if not signed and result <= 0:
         raise ValueError('จำนวนต้องมากกว่า 0')
     return result
+
+
+def parse_whole_baht(value: str | int | Decimal) -> int:
+    err = 'กรุณาระบุจำนวนเงินเป็นจำนวนเต็มบาท (1–100,000 บาท ไม่มีทศนิยมหรือเศษสตางค์)'
+    if isinstance(value, bool):
+        raise DomainError(err)
+    try:
+        dec = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        raise DomainError(err) from None
+    if not dec.is_finite() or dec < 1 or dec > 100_000 or dec != dec.to_integral_value():
+        raise DomainError(err)
+    return int(dec)
+
+
+def _parse_gateway_iso(raw: object, fallback_minutes: int | None = None) -> datetime | None:
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.strip())
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        except ValueError:
+            pass
+    if fallback_minutes is None:
+        return None
+    return datetime.now(UTC) + timedelta(minutes=fallback_minutes)
+
+
+def _build_bank_qr_caption(unique_satang: int, credited_units: int, order_ref: str, expires_at: datetime) -> str:
+    exp_thai = expires_at.astimezone(ZoneInfo('Asia/Bangkok')).strftime('%H:%M น. เวลาไทย')
+    return (
+        f'🏦 <b>เติมเครดิตผ่าน PromptPay QR</b>\n'
+        f'ยอดที่ต้องโอน (แตะค้างเพื่อคัดลอก): <code>{unique_satang / 100:.2f}</code> บาท\n'
+        f'เครดิตที่จะได้รับ: <b>{format_units(credited_units)} credit</b>\n'
+        f'เลขอ้างอิง: <code>{escape(order_ref)}</code>\n'
+        f'หมดอายุ: {exp_thai}\n\n'
+        '⚠️ กรุณาสแกน QR หรือโอนให้ตรงยอดที่ระบุข้างต้น ระบบจะเติมเครดิตให้อัตโนมัติครับ '
+        '(หากมียอดชนกัน ระบบจะบวกเพิ่มเป็นจำนวนเต็มบาทและคิดเครดิตเพิ่มให้ตามยอดโอนจริง)'
+    )
 
 
 def keyboard(*rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
@@ -170,8 +214,8 @@ class TelegramController:
             if current == 'bank_slip':
                 return await self.verify_bank_slip(message, user_id, state)
             if current == 'gw_bank_amount':
-                amount = Decimal(parse_amount(text, decimals=2)) / UNITS
-                return await self.gateway_bank_topup(message, user_id, amount, state)
+                amount_baht = parse_whole_baht(text)
+                return await self.gateway_bank_topup(message, user_id, amount_baht, state)
             if current == 'gw_usdt_amount':
                 amount = Decimal(parse_amount(text, decimals=2)) / UNITS
                 return await self.gateway_usdt_topup(message, user_id, amount, state)
@@ -195,7 +239,13 @@ class TelegramController:
             text = str(exc)
         elif isinstance(exc, PaymentGatewayError):
             LOG.warning('Payment gateway request failed (%s)', type(exc).__name__)
-            text = 'ระบบชำระเงินขัดข้องชั่วคราว กรุณาลองใหม่ภายหลัง'
+            if exc.status_code == 409:
+                text = (
+                    'คุณมีรายการรอชำระเงินค้างอยู่แล้ว กรุณาชำระหรือกดยกเลิกรายการเดิมก่อนสร้างรายการใหม่ '
+                    '(หรือลองใหม่ภายหลังหากยอดนี้เต็มชั่วคราว)'
+                )
+            else:
+                text = 'ระบบชำระเงินขัดข้องชั่วคราว กรุณาลองใหม่ภายหลัง'
         else:
             LOG.error('Telegram action failed (%s)', type(exc).__name__)
             text = 'ระบบขัดข้องชั่วคราว กรุณาลองใหม่ภายหลัง การซื้อที่สำเร็จดูได้ในประวัติ'
@@ -241,7 +291,7 @@ class TelegramController:
                 await state.set_state('gw_bank_amount')
                 return await self.say(
                     message,
-                    'เลือกยอดเงินบาท หรือพิมพ์จำนวนเงินที่ต้องการ (1–100,000 บาท)',
+                    'เลือกยอดเงินบาท หรือพิมพ์จำนวนเต็มบาทที่ต้องการ (1–100,000 บาท ไม่มีเศษสตางค์)',
                     keyboard(
                         [('150 บาท', 'gwbank:150'), ('300 บาท', 'gwbank:300')],
                         [('500 บาท', 'gwbank:500'), ('1,000 บาท', 'gwbank:1000')],
@@ -263,15 +313,13 @@ class TelegramController:
                     ),
                 )
             if action.startswith('gwbank:'):
-                return await self.gateway_bank_topup(message, user_id, Decimal(action[7:]), state)
+                return await self.gateway_bank_topup(message, user_id, parse_whole_baht(action[7:]), state)
             if action.startswith('gwusdt:'):
                 return await self.gateway_usdt_topup(message, user_id, Decimal(action[7:]), state)
             if action.startswith('gwcheck:'):
                 return await self.gateway_check_status(message, user_id, action[8:])
             if action.startswith('gwcancel:'):
-                await self.call('mark_gateway_topup_status', action[9:], 'cancelled')
-                await state.clear()
-                return await self.say(message, 'ยกเลิกคำขอแล้ว หากโอนแล้วกรุณาติดต่อแอดมิน')
+                return await self.gateway_cancel_topup(message, user_id, action[9:], state)
             if action == 'method:binance':
                 await state.clear()
                 await state.set_state('topup')
@@ -349,52 +397,33 @@ class TelegramController:
                        'ดูหรือขอส่งรายการเดิมได้ในประวัติ')
         await self.menu(message, user_id)
 
-    async def gateway_bank_topup(self, message, user_id, amount_thb: Decimal, state):
+    async def gateway_bank_topup(self, message, user_id, amount_thb: int | Decimal, state):
         if self.gateway is None:
             return await self.say(message, 'ระบบ Payment Gateway ยังไม่พร้อมใช้งาน')
-        if not 1 <= amount_thb <= 100_000:
-            raise ValueError('amount_thb')
+        baht_int = parse_whole_baht(amount_thb)
         order_ref = f'TG-{user_id}-{uuid4().hex[:8].upper()}'
         order = await asyncio.to_thread(
             self.gateway.create_order,
-            user_id=user_id,
-            payment_method='BANK_TRANSFER',
-            amount_baht=float(amount_thb),
-            description=f'Telegram topup {user_id}',
-            order_ref=order_ref,
+            user_id=user_id, payment_method='BANK_TRANSFER', order_type='CREDIT_TOPUP',
+            amount_baht=baht_int, description=f'Telegram topup {user_id}', order_ref=order_ref,
         )
-        unique_str = str(order.get('uniqueAmountBaht') or order.get('baseAmountBaht') or amount_thb)
+        unique_str = str(order.get('uniqueAmountBaht') or order.get('baseAmountBaht') or baht_int)
         unique_satang = int((Decimal(unique_str) * 100).to_integral_value())
         rate_satang = await self.call('get_bank_rate_satang')
         credited_units = bank_satang_to_units(unique_satang, rate_satang)
-        raw_exp = str(order.get('expires_at') or '')
-        try:
-            expires_at = datetime.fromisoformat(raw_exp.replace('Z', '+00:00'))
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=UTC)
-        except ValueError:
-            expires_at = datetime.now(UTC) + timedelta(minutes=15)
-        await self.call(
-            'create_gateway_topup',
-            user_id,
-            gateway_order_id=str(order['id']),
-            order_ref=str(order.get('order_ref') or order_ref),
-            payment_method='BANK_TRANSFER',
-            currency='THB',
-            amount_satang=unique_satang,
-            credited_units=credited_units,
-            expires_at=expires_at,
-            platform='telegram',
+        expires_at = _parse_gateway_iso(order.get('expires_at'), fallback_minutes=10)
+        final_ref = str(order.get('order_ref') or order_ref)
+        topup = await self.call(
+            'create_gateway_topup', user_id, gateway_order_id=str(order['id']),
+            order_ref=final_ref, payment_method='BANK_TRANSFER', currency='THB',
+            amount_satang=unique_satang, credited_units=credited_units,
+            expires_at=expires_at, platform='telegram',
         )
         await state.clear()
-        exp_thai = expires_at.astimezone(ZoneInfo('Asia/Bangkok')).strftime('%H:%M น. เวลาไทย')
-        text = (
-            f'🏦 <b>เติมเครดิตผ่าน PromptPay QR</b>\n'
-            f'ยอดที่ต้องโอน (แตะค้างเพื่อคัดลอก): <code>{unique_satang / 100:.2f}</code> บาท\n'
-            f'เครดิตที่จะได้รับ: <b>{format_units(credited_units)} credit</b>\n'
-            f'เลขอ้างอิง: <code>{escape(str(order.get("order_ref") or order_ref))}</code>\n'
-            f'หมดอายุ: {exp_thai}\n\n'
-            '⚠️ กรุณาสแกน QR หรือโอนยอดให้ตรงเป๊ะตามเศษสตางค์ ระบบจะเติมเครดิตให้อัตโนมัติครับ'
+        shown_satang = topup['amount_satang'] if topup.get('amount_satang') is not None else unique_satang
+        text = _build_bank_qr_caption(
+            shown_satang, topup['credited_units'], topup['order_ref'],
+            _parse_gateway_iso(topup.get('expires_at'), fallback_minutes=10),
         )
         markup = keyboard(
             [('🔄 เช็คสถานะการโอน', f'gwcheck:{order["id"]}')],
@@ -402,13 +431,10 @@ class TelegramController:
         )
         data_url = str(order.get('qrDataUrl') or '')
         if data_url and hasattr(message, 'answer_photo'):
-            b64 = data_url.split('base64,', 1)[-1]
-            png_bytes = base64.b64decode(b64)
+            png_bytes = base64.b64decode(data_url.split('base64,', 1)[-1])
             await message.answer_photo(
                 BufferedInputFile(png_bytes, filename='promptpay-qr.png'),
-                caption=text,
-                reply_markup=markup,
-                parse_mode='HTML',
+                caption=text, reply_markup=markup, parse_mode='HTML',
             )
             return
         await message.answer(text, reply_markup=markup, parse_mode='HTML')
@@ -421,42 +447,29 @@ class TelegramController:
         order_ref = f'TG-{user_id}-{uuid4().hex[:8].upper()}'
         order = await asyncio.to_thread(
             self.gateway.create_order,
-            user_id=user_id,
-            payment_method='USDT_BEP20',
-            amount_usdt=float(amount_usdt),
-            description=f'Telegram USDT topup {user_id}',
-            order_ref=order_ref,
+            user_id=user_id, payment_method='USDT_BEP20', order_type='CREDIT_TOPUP',
+            amount_usdt=float(amount_usdt), description=f'Telegram USDT topup {user_id}', order_ref=order_ref,
         )
         unique_str = str(order.get('uniqueAmountUsdt') or amount_usdt)
         unique_units = int((Decimal(unique_str) * UNITS).to_integral_value())
-        raw_exp = str(order.get('expires_at') or '')
-        try:
-            expires_at = datetime.fromisoformat(raw_exp.replace('Z', '+00:00'))
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=UTC)
-        except ValueError:
-            expires_at = datetime.now(UTC) + timedelta(minutes=15)
-        await self.call(
-            'create_gateway_topup',
-            user_id,
-            gateway_order_id=str(order['id']),
-            order_ref=str(order.get('order_ref') or order_ref),
-            payment_method='USDT_BEP20',
-            currency='USDT',
-            amount_units=unique_units,
-            credited_units=unique_units,
-            expires_at=expires_at,
-            platform='telegram',
+        expires_at = _parse_gateway_iso(order.get('expires_at'), fallback_minutes=15)
+        final_ref = str(order.get('order_ref') or order_ref)
+        topup = await self.call(
+            'create_gateway_topup', user_id, gateway_order_id=str(order['id']),
+            order_ref=final_ref, payment_method='USDT_BEP20', currency='USDT',
+            amount_units=unique_units, credited_units=unique_units,
+            expires_at=expires_at, platform='telegram',
         )
         await state.clear()
         wallet = str(order.get('walletAddress') or order.get('qr_payload') or '')
-        exp_thai = expires_at.astimezone(ZoneInfo('Asia/Bangkok')).strftime('%H:%M น. เวลาไทย')
+        shown_exp = _parse_gateway_iso(topup.get('expires_at'), fallback_minutes=15)
+        exp_thai = shown_exp.astimezone(ZoneInfo('Asia/Bangkok')).strftime('%H:%M น. เวลาไทย')
         text = (
             f'💎 <b>เติมเครดิตผ่าน USDT (BEP20 / BSC)</b>\n'
             f'กระเป๋าปลายทาง: <code>{escape(wallet)}</code>\n'
-            f'ยอดที่ต้องโอน: <code>{format_units(unique_units)}</code> USDT\n'
-            f'เครดิตที่จะได้รับ: <b>{format_units(unique_units)} credit</b>\n'
-            f'เลขอ้างอิง: <code>{escape(str(order.get("order_ref") or order_ref))}</code>\n'
+            f'ยอดที่ต้องโอน: <code>{format_units(topup["amount_units"] or unique_units)}</code> USDT\n'
+            f'เครดิตที่จะได้รับ: <b>{format_units(topup["credited_units"])} credit</b>\n'
+            f'เลขอ้างอิง: <code>{escape(topup["order_ref"])}</code>\n'
             f'หมดอายุ: {exp_thai}\n\n'
             '⚠️ โอนผ่านเครือข่าย BNB Smart Chain (BEP20) ให้ตรงยอดทศนิยม ระบบตรวจให้อัตโนมัติครับ'
         )
@@ -466,35 +479,47 @@ class TelegramController:
         )
         await message.answer(text, reply_markup=markup, parse_mode='HTML')
 
+    async def gateway_cancel_topup(self, message, user_id, gateway_order_id, state):
+        topup = await self.call('get_user_gateway_topup', user_id, gateway_order_id)
+        if topup['status'] == 'paid':
+            await state.clear()
+            return await self.say(message, 'รายการนี้ชำระเงินและเติมเครดิตเรียบร้อยแล้ว ไม่สามารถยกเลิกได้',
+                                  keyboard([('เมนูหลัก', 'menu')]))
+        local_status = 'cancelled'
+        if self.gateway is not None and topup['status'] == 'pending':
+            try:
+                await asyncio.to_thread(self.gateway.cancel_order, gateway_order_id)
+            except PaymentGatewayError:
+                order = await asyncio.to_thread(self.gateway.get_order_status, gateway_order_id)
+                remote_status = str(order.get('status', '')).upper()
+                if remote_status == 'PAID':
+                    await state.clear()
+                    return await self.gateway_check_status(message, user_id, gateway_order_id)
+                if remote_status not in ('CANCELLED', 'EXPIRED'):
+                    raise PaymentGatewayError('Gateway order is still pending; retry cancel') from None
+                local_status = remote_status.lower()
+        await self.call('mark_gateway_topup_status', gateway_order_id, local_status, user_id=user_id)
+        await state.clear()
+        await self.say(message, 'ยกเลิกคำขอแล้ว หากโอนแล้วกรุณาติดต่อแอดมิน')
+
     async def gateway_check_status(self, message, user_id, gateway_order_id):
         if self.gateway is None:
             return await self.say(message, 'ระบบ Payment Gateway ยังไม่พร้อมใช้งาน')
+        await self.call('get_user_gateway_topup', user_id, gateway_order_id)
         order = await asyncio.to_thread(self.gateway.get_order_status, gateway_order_id)
         status = str(order.get('status', '')).upper()
         if status == 'PAID':
-            paid_at = None
-            raw_paid = order.get('paid_at')
-            if isinstance(raw_paid, str) and raw_paid.strip():
-                try:
-                    paid_at = datetime.fromisoformat(raw_paid.replace('Z', '+00:00'))
-                    if paid_at.tzinfo is None:
-                        paid_at = paid_at.replace(tzinfo=UTC)
-                except ValueError:
-                    paid_at = None
             result = await self.call(
-                'complete_gateway_topup',
-                gateway_order_id,
-                paid_at=paid_at,
-                order_ref=order.get('order_ref'),
+                'complete_gateway_topup', gateway_order_id,
+                paid_at=_parse_gateway_iso(order.get('paid_at')), order_ref=order.get('order_ref'),
             )
-            await self.say(
+            return await self.say(
                 message,
                 f'✅ เติมเครดิตสำเร็จแล้ว!\nยอดคงเหลือปัจจุบัน: {format_units(result["balance_units"])} credit',
                 keyboard([('เมนูหลัก', 'menu')]),
             )
-            return
         if status in ('EXPIRED', 'CANCELLED'):
-            await self.call('mark_gateway_topup_status', gateway_order_id, status.lower())
+            await self.call('mark_gateway_topup_status', gateway_order_id, status.lower(), user_id=user_id)
             return await self.say(message, 'คำขอนี้หมดอายุหรือถูกยกเลิกแล้ว กรุณาสร้างรายการใหม่',
                                   keyboard([('เมนูหลัก', 'menu')]))
         await self.say(

@@ -1,5 +1,17 @@
 # Project Plan
 
+## งานติดตาม: แก้สัญญาเชื่อมต่อ Payment Gateway กลาง (โหมดจำนวนเต็มบาท บวกเพิ่มเท่านั้นเมื่อยอดชน)
+
+- สถานะ: แก้โค้ด ผ่าน code & security review และทดสอบครบแล้ว (2026-12-15); รอคำยืนยันก่อน commit/push — 268 tests ผ่าน, 9 PostgreSQL integration tests ข้ามเพราะไม่มี `TEST_DATABASE_URL`, coverage 85%, Ruff 0 errors, `git diff --check` ผ่าน
+- เป้าหมาย: ปรับสัญญา API ของ `Email-Domain-Telegram-Bot` ให้ตรงกับ `NethinatService_AutoPayment` v1.16.2 สำหรับการเช็คยอดเงินเข้าอัตโนมัติจาก MacroDroid + ถุงเงิน ในโหมดจำนวนเต็มบาท (`WHOLE_BAHT`) และเติมเครดิต (`CREDIT_TOPUP` ที่บวกเพิ่มเท่านั้นเมื่อยอดชน ไม่มีลดราคา)
+- หลักฐานจากการเทียบโค้ด 2 โปรเจกต์:
+  - `NethinatService_AutoPayment` (`src/middleware/apiAuth.js`) แยก prefix `TEAM_MAIL:` ออกจาก `API_KEYS` และตรวจเฉพาะคีย์ล้วน แต่ `PaymentGatewayClient` ส่ง prefix ติดไปใน `X-API-Key` ทำให้โดน 401
+  - `PaymentGatewayClient.create_order()` ไม่ได้ส่ง `orderType: "CREDIT_TOPUP"` และส่ง `amountBaht` แบบ `float` ทำให้ Gateway ตีเป็น `ITEM` (มีส่วนลดเมื่อยอดชน) และตีกลับ `400` เมื่อส่งทศนิยม
+  - ปุ่ม `gwcancel` ใน Telegram ไม่ได้สั่ง `POST /orders/{id}/cancel` ไปที่ Gateway (ติด 1-User Active Pending Lock 409) และไม่ได้ตรวจ ownership ของ `user_id`
+  - `GatewayPaymentPoller.poll_once()` ไม่ได้แยก error รายบิล, Webhook/Poller สำหรับ Guest Checkout ยังไม่ตัดสต็อกอีเมลทันที, `ALLOWED_HOSTS` ไม่มี loopback `127.0.0.1`/`localhost` อัตโนมัติ, `logging_utils.py` ยังไม่ redact คีย์ Gateway/Store, `sales_report()` และกราฟ Dashboard ยังไม่นับรายการจาก `GatewayTopup`
+- แผนและข้อกำหนด: ทำตาม TDD เขียน regression tests ในไฟล์ใหม่ `tests/test_gateway_contract_fixes.py` (คงไฟล์ใหม่ < 800 บรรทัด และฟังก์ชันใหม่/ที่แก้ <= 50 บรรทัด โดยไม่แตกไฟล์เก่าที่มีอยู่แล้วเพื่อกันพัง) → แก้โค้ดและเอกสาร `docs/WEB_GUEST_CHECKOUT_API.md` → รัน code & security review และแก้ตามผลตรวจ → รัน full test suite (coverage >= 80%), Ruff, `git diff --check` และอัปเดต `CHANGELOG.md`
+- ความเสี่ยง: คงความเข้ากันได้ย้อนหลังกับ `.env` เดิม (รองรับ `PAYMENT_GATEWAY_API_KEY` ทั้งแบบมีและไม่มี prefix `TEAM_MAIL:` และคง fallback โหมดเดิมเมื่อยังไม่ตั้ง `PAYMENT_GATEWAY_*`) และป้องกัน race condition กรณีผู้ใช้กดยกเลิกหลังเงินเข้าแล้ว
+
 ## งานติดตาม: แจ้งผลเมื่อกดปุ่มซื้อด่วนเดิมซ้ำ
 
 - สถานะ: deploy ผ่าน bot-manager แล้ว (2026-10-26); bot/worker/web active

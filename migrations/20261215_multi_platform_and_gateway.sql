@@ -29,5 +29,6 @@ CREATE TABLE IF NOT EXISTS gateway_topups (
 CREATE INDEX IF NOT EXISTS ix_gateway_topups_user_id ON gateway_topups (user_id);
 CREATE INDEX IF NOT EXISTS ix_gateway_topups_platform ON gateway_topups (platform);
 CREATE INDEX IF NOT EXISTS ix_gateway_topups_status ON gateway_topups (status);
+CREATE INDEX IF NOT EXISTS ix_gateway_topups_status_paid_at ON gateway_topups (status, paid_at);
 
 COMMIT;

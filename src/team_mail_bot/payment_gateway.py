@@ -1,15 +1,24 @@
 """HTTP client and poller for the central NethinatService_AutoPayment gateway."""
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, urlsplit
 
 import httpx
 
+LOG = logging.getLogger(__name__)
+_VALID_ORDER_TYPES = frozenset({"CREDIT_TOPUP", "ITEM"})
+
 
 class PaymentGatewayError(RuntimeError):
     """Safe error without upstream credentials or raw transport secrets."""
+
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _validate_gateway_url(base_url: str) -> str:
@@ -21,6 +30,49 @@ def _validate_gateway_url(base_url: str) -> str:
     if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
         return base_url.strip().rstrip("/")
     raise ValueError("PAYMENT_GATEWAY_URL must use HTTPS or localhost HTTP")
+
+
+def normalize_gateway_api_key(api_key: str, source: str = "TEAM_MAIL") -> str:
+    """Strip <SOURCE>:/ADMIN: prefix so X-API-Key matches NethinatService_AutoPayment."""
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ValueError("PAYMENT_GATEWAY_API_KEY is required")
+    raw = api_key.strip()
+    if ":" in raw:
+        prefix, rest = raw.split(":", 1)
+        clean_prefix, clean_rest = prefix.strip().upper(), rest.strip()
+        if clean_rest and clean_prefix in {source.strip().upper(), "ADMIN"}:
+            return clean_rest
+    return raw
+
+
+def _bound_baht_int(value: int, field_name: str) -> int:
+    if type(value) is not int or not 0 <= value <= 20:
+        raise ValueError(f"{field_name} must be an integer between 0 and 20")
+    return value
+
+
+def _whole_baht_int(value: float | Decimal | str) -> int:
+    if type(value) is bool:
+        raise ValueError("amount_baht must be a whole integer Baht amount")
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError("amount_baht must be a whole integer Baht amount") from None
+    if not dec.is_finite() or dec < 1 or dec > 1_000_000 or dec != dec.to_integral_value():
+        raise ValueError("amount_baht must be a whole integer Baht amount")
+    return int(dec)
+
+
+def _parse_paid_at(raw_paid: object) -> datetime | None:
+    if not isinstance(raw_paid, str) or not raw_paid.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw_paid.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 class PaymentGatewayClient:
@@ -37,11 +89,9 @@ class PaymentGatewayClient:
         client: httpx.Client | None = None,
     ):
         self._base_url = _validate_gateway_url(base_url)
-        if not isinstance(api_key, str) or not api_key.strip():
-            raise ValueError("PAYMENT_GATEWAY_API_KEY is required")
-        if not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", source):
-            raise ValueError("PAYMENT_GATEWAY_SOURCE must be 1-64 alphanumeric, _ or - characters")
-        self._api_key = api_key.strip()
+        if not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", source):
+            raise ValueError("PAYMENT_GATEWAY_SOURCE must be 1-32 alphanumeric, _ or - characters")
+        self._api_key = normalize_gateway_api_key(api_key, source)
         self.source = source
         self.callback_url = callback_url.strip()
         self._owns_client = client is None
@@ -68,29 +118,45 @@ class PaymentGatewayClient:
             data = body.get("data")
             return data if isinstance(data, dict) else {}
         err = body.get("error") or f"Payment gateway returned HTTP {response.status_code}"
-        raise PaymentGatewayError(str(err)[:300])
+        raise PaymentGatewayError(str(err)[:300], status_code=response.status_code)
 
     def create_order(
         self,
         *,
         user_id: int | str,
         payment_method: str = "BANK_TRANSFER",
-        amount_baht: float | int | None = None,
-        amount_usdt: float | int | None = None,
+        order_type: str = "CREDIT_TOPUP",
+        amount_baht: Decimal | float | None = None,
+        amount_usdt: float | Decimal | None = None,
+        customer_ip: str | None = None,
+        max_discount_baht: int | None = None,
+        max_surcharge_baht: int | None = None,
         description: str = "",
         order_ref: str | None = None,
-        expiry_minutes: int = 15,
+        expiry_minutes: int = 10,
     ) -> dict:
+        normalized_type = str(order_type).strip().upper()
+        if normalized_type not in _VALID_ORDER_TYPES:
+            raise ValueError("order_type must be CREDIT_TOPUP or ITEM")
         payload: dict = {
             "source": self.source,
             "paymentMethod": payment_method,
+            "orderType": normalized_type,
             "userId": str(user_id),
             "expiryMinutes": expiry_minutes,
         }
+        if payment_method == "BANK_TRANSFER":
+            payload["amountMode"] = "WHOLE_BAHT"
         if amount_baht is not None:
-            payload["amountBaht"] = amount_baht
+            payload["amountBaht"] = _whole_baht_int(amount_baht)
         if amount_usdt is not None:
-            payload["amountUsdt"] = amount_usdt
+            payload["amountUsdt"] = float(amount_usdt)
+        if isinstance(customer_ip, str) and customer_ip.strip():
+            payload["customerIp"] = customer_ip.strip()[:64]
+        if max_discount_baht is not None:
+            payload["maxDiscountBaht"] = _bound_baht_int(max_discount_baht, "max_discount_baht")
+        if max_surcharge_baht is not None:
+            payload["maxSurchargeBaht"] = _bound_baht_int(max_surcharge_baht, "max_surcharge_baht")
         if description:
             payload["description"] = description[:200]
         if order_ref:
@@ -111,6 +177,13 @@ class PaymentGatewayClient:
         if not isinstance(order, dict) or not order.get("status"):
             raise PaymentGatewayError("Payment gateway returned malformed status payload")
         return order
+
+    def cancel_order(self, gateway_order_id: str) -> dict:
+        if not isinstance(gateway_order_id, str) or not gateway_order_id.strip():
+            raise ValueError("Invalid gateway order ID")
+        data = self._request("POST", f"/orders/{quote(gateway_order_id.strip(), safe='')}/cancel")
+        order = data.get("order")
+        return order if isinstance(order, dict) else {}
 
     def verify_slip(self, gateway_order_id: str, qr_payload: str) -> dict:
         if not isinstance(gateway_order_id, str) or not gateway_order_id.strip():
@@ -134,30 +207,28 @@ class GatewayPaymentPoller:
         self.client = client
         self.service = service
 
+    def _reconcile_row(self, row: dict) -> bool:
+        order = self.client.get_order_status(row["gateway_order_id"])
+        status = str(order.get("status", "")).upper()
+        if status == "PAID":
+            self.service.complete_gateway_topup(
+                row["gateway_order_id"],
+                paid_at=_parse_paid_at(order.get("paid_at")),
+                order_ref=order.get("order_ref"),
+            )
+            return True
+        if status in ("EXPIRED", "CANCELLED"):
+            self.service.mark_gateway_topup_status(row["gateway_order_id"], status.lower())
+            return True
+        return False
+
     def poll_once(self) -> int:
         pending = self.service.list_pending_gateway_topups()
         updated = 0
         for row in pending:
-            order = self.client.get_order_status(row["gateway_order_id"])
-            status = str(order.get("status", "")).upper()
-            if status == "PAID":
-                paid_at = None
-                raw_paid = order.get("paid_at")
-                if isinstance(raw_paid, str) and raw_paid.strip():
-                    try:
-                        parsed = datetime.fromisoformat(raw_paid.replace("Z", "+00:00"))
-                        if parsed.tzinfo is None:
-                            parsed = parsed.replace(tzinfo=UTC)
-                        paid_at = parsed.astimezone(UTC)
-                    except ValueError:
-                        paid_at = None
-                self.service.complete_gateway_topup(
-                    row["gateway_order_id"],
-                    paid_at=paid_at,
-                    order_ref=order.get("order_ref"),
-                )
-                updated += 1
-            elif status in ("EXPIRED", "CANCELLED"):
-                self.service.mark_gateway_topup_status(row["gateway_order_id"], status.lower())
-                updated += 1
+            try:
+                if self._reconcile_row(row):
+                    updated += 1
+            except Exception as exc:  # noqa: BLE001 - isolate one failing order from others.
+                LOG.warning("Gateway top-up poll deferred (%s)", type(exc).__name__)
         return updated

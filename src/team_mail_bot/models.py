@@ -166,7 +166,10 @@ class Setting(Base):
 
 class GatewayTopup(Base):
     __tablename__ = 'gateway_topups'
-    __table_args__ = (CheckConstraint('credited_units > 0'),)
+    __table_args__ = (
+        CheckConstraint('credited_units > 0'),
+        Index('ix_gateway_topups_status_paid_at', 'status', 'paid_at'),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     gateway_order_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
     order_ref: Mapped[str] = mapped_column(String(128), unique=True, index=True)

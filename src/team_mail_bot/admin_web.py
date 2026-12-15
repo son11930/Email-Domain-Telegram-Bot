@@ -30,6 +30,41 @@ UNITS = 100_000_000
 THAI_TIME = ZoneInfo('Asia/Bangkok')
 
 
+def _extract_customer_ip(request: Request, body: dict) -> str | None:
+    body_ip = body.get('customer_ip')
+    raw = body_ip if isinstance(body_ip, str) and body_ip.strip() else (request.headers.get('X-Customer-IP') or '')
+    cleaned = str(raw).strip()[:64]
+    return cleaned or None
+
+
+def _gateway_http_status(exc: PaymentGatewayError) -> int:
+    return exc.status_code if exc.status_code in (400, 409) else 502
+
+
+def _parse_store_whole_baht(raw: object) -> int:
+    if isinstance(raw, bool):
+        raise HTTPException(400, 'amount_baht must be a whole integer between 1 and 100000')
+    try:
+        dec = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        raise HTTPException(400, 'amount_baht must be a whole integer between 1 and 100000') from None
+    if not dec.is_finite() or not 1 <= dec <= 100_000 or dec != dec.to_integral_value():
+        raise HTTPException(400, 'amount_baht must be a whole integer between 1 and 100000')
+    return int(dec)
+
+
+def _parse_iso_utc(raw: object, fallback_minutes: int | None = None) -> datetime | None:
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.strip())
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        except ValueError:
+            pass
+    if fallback_minutes is None:
+        return None
+    return datetime.now(UTC) + timedelta(minutes=fallback_minutes)
+
+
 def thai_datetime(value):
     if not value:
         return '—'
@@ -291,16 +326,7 @@ def create_app(service, settings, auth_client=None, gateway=None):
         order = body.get('order')
         if not isinstance(order, dict) or not order.get('id'):
             raise HTTPException(400, 'Missing order.id')
-        paid_at = None
-        raw_paid = order.get('paid_at')
-        if isinstance(raw_paid, str) and raw_paid.strip():
-            try:
-                parsed = datetime.fromisoformat(raw_paid.replace('Z', '+00:00'))
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=UTC)
-                paid_at = parsed.astimezone(UTC)
-            except ValueError:
-                paid_at = None
+        paid_at = _parse_iso_utc(order.get('paid_at'))
         result = await asyncio.to_thread(
             service.complete_gateway_topup,
             str(order['id']),
@@ -425,16 +451,17 @@ def create_app(service, settings, auth_client=None, gateway=None):
         await asyncio.to_thread(service.ensure_user, user_id, str(body.get('name', '') or '')[:256], platform='web')
         order_ref = f'WEB-{user_id}-{secrets.token_hex(4).upper()}'
         desc = str(body.get('description', f'Web topup {user_id}') or '')[:200]
+        customer_ip = _extract_customer_ip(request, body)
         try:
             if method == 'BANK_TRANSFER':
-                amount_baht = Decimal(str(body.get('amount_baht', 0)))
-                if not amount_baht.is_finite() or not 1 <= amount_baht <= 100_000:
-                    raise HTTPException(400, 'amount_baht must be between 1 and 100000')
+                amount_baht = _parse_store_whole_baht(body.get('amount_baht', 0))
                 gw_order = await asyncio.to_thread(
                     gw.create_order,
                     user_id=user_id,
                     payment_method='BANK_TRANSFER',
-                    amount_baht=float(amount_baht),
+                    order_type='CREDIT_TOPUP',
+                    amount_baht=amount_baht,
+                    customer_ip=customer_ip,
                     description=desc,
                     order_ref=order_ref,
                 )
@@ -451,7 +478,9 @@ def create_app(service, settings, auth_client=None, gateway=None):
                     gw.create_order,
                     user_id=user_id,
                     payment_method='USDT_BEP20',
+                    order_type='CREDIT_TOPUP',
                     amount_usdt=float(amount_usdt),
+                    customer_ip=customer_ip,
                     description=desc,
                     order_ref=order_ref,
                 )
@@ -463,15 +492,9 @@ def create_app(service, settings, auth_client=None, gateway=None):
         except (InvalidOperation, ValueError, TypeError):
             raise HTTPException(400, 'Invalid topup amount') from None
         except PaymentGatewayError as exc:
-            raise HTTPException(502, str(exc)) from None
+            raise HTTPException(_gateway_http_status(exc), str(exc)) from None
 
-        raw_exp = str(gw_order.get('expires_at') or '')
-        try:
-            expires_at = datetime.fromisoformat(raw_exp.replace('Z', '+00:00'))
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=UTC)
-        except ValueError:
-            expires_at = datetime.now(UTC) + timedelta(minutes=15)
+        expires_at = _parse_iso_utc(gw_order.get('expires_at'), fallback_minutes=10)
 
         topup = await asyncio.to_thread(
             service.create_gateway_topup,
@@ -499,15 +522,7 @@ def create_app(service, settings, auth_client=None, gateway=None):
         status = str(gw_order.get('status', '')).upper()
         result = None
         if status == 'PAID':
-            paid_at = None
-            raw_paid = gw_order.get('paid_at')
-            if isinstance(raw_paid, str) and raw_paid.strip():
-                try:
-                    paid_at = datetime.fromisoformat(raw_paid.replace('Z', '+00:00'))
-                    if paid_at.tzinfo is None:
-                        paid_at = paid_at.replace(tzinfo=UTC)
-                except ValueError:
-                    paid_at = None
+            paid_at = _parse_iso_utc(gw_order.get('paid_at'))
             result = await asyncio.to_thread(
                 service.complete_gateway_topup,
                 gateway_order_id,
@@ -546,8 +561,9 @@ def create_app(service, settings, auth_client=None, gateway=None):
         total_units = quantity * price_units
         guest_user_id = 8_000_000_000_000_000_000 + secrets.randbelow(1_000_000_000_000_000)
         customer_name = str(body.get('customer_name', 'Web Guest') or 'Web Guest')[:256]
-        await asyncio.to_thread(service.ensure_user, guest_user_id, customer_name, platform='web')
         order_ref = f'GUEST-{quantity}-{secrets.token_hex(4).upper()}'
+        customer_ip = _extract_customer_ip(request, body)
+        gw_user_id: int | str = 'guest' if customer_ip else guest_user_id
 
         try:
             if method == 'BANK_TRANSFER':
@@ -556,9 +572,11 @@ def create_app(service, settings, auth_client=None, gateway=None):
                 amount_baht = max(1, int(exact_baht.to_integral_value(rounding=ROUND_UP)))
                 gw_order = await asyncio.to_thread(
                     gw.create_order,
-                    user_id=guest_user_id,
+                    user_id=gw_user_id,
                     payment_method='BANK_TRANSFER',
+                    order_type='CREDIT_TOPUP',
                     amount_baht=amount_baht,
+                    customer_ip=customer_ip,
                     description=f'Guest {quantity} emails',
                     order_ref=order_ref,
                 )
@@ -570,9 +588,11 @@ def create_app(service, settings, auth_client=None, gateway=None):
                 amount_usdt = float(max(Decimal('0.10'), exact_usdt))
                 gw_order = await asyncio.to_thread(
                     gw.create_order,
-                    user_id=guest_user_id,
+                    user_id=gw_user_id,
                     payment_method='USDT_BEP20',
+                    order_type='CREDIT_TOPUP',
                     amount_usdt=amount_usdt,
+                    customer_ip=customer_ip,
                     description=f'Guest {quantity} emails',
                     order_ref=order_ref,
                 )
@@ -581,20 +601,31 @@ def create_app(service, settings, auth_client=None, gateway=None):
                 amount_units = int((Decimal(unique_str) * CORE_UNITS).to_integral_value())
                 currency = 'USDT'
         except PaymentGatewayError as exc:
-            raise HTTPException(502, str(exc)) from None
+            raise HTTPException(_gateway_http_status(exc), str(exc)) from None
 
-        raw_exp = str(gw_order.get('expires_at') or '')
+        gw_id = str(gw_order['id'])
         try:
-            expires_at = datetime.fromisoformat(raw_exp.replace('Z', '+00:00'))
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=UTC)
-        except ValueError:
-            expires_at = datetime.now(UTC) + timedelta(minutes=15)
+            existing_topup = await asyncio.to_thread(service.get_gateway_topup, gw_id)
+        except DomainError:
+            existing_topup = None
+        if existing_topup is not None:
+            return JSONResponse({
+                'ok': True,
+                'gateway_order_id': gw_id,
+                'order_ref': existing_topup['order_ref'],
+                'quantity': quantity,
+                'total_units': existing_topup['credited_units'],
+                'status': str(existing_topup['status']).upper(),
+                'payment': gw_order,
+            }, status_code=200)
+
+        await asyncio.to_thread(service.ensure_user, guest_user_id, customer_name, platform='web')
+        expires_at = _parse_iso_utc(gw_order.get('expires_at'), fallback_minutes=10)
 
         await asyncio.to_thread(
             service.create_gateway_topup,
             guest_user_id,
-            gateway_order_id=str(gw_order['id']),
+            gateway_order_id=gw_id,
             order_ref=str(gw_order.get('order_ref') or order_ref),
             payment_method=method,
             currency=currency,
@@ -606,7 +637,7 @@ def create_app(service, settings, auth_client=None, gateway=None):
         )
         return JSONResponse({
             'ok': True,
-            'gateway_order_id': str(gw_order['id']),
+            'gateway_order_id': gw_id,
             'order_ref': str(gw_order.get('order_ref') or order_ref),
             'quantity': quantity,
             'total_units': total_units,
@@ -617,6 +648,17 @@ def create_app(service, settings, auth_client=None, gateway=None):
     @app.get('/api/v1/store/guest-checkout/{gateway_order_id}')
     async def store_guest_checkout_status(request: Request, gateway_order_id: str):
         require_store_api_key(request)
+        topup = await asyncio.to_thread(service.get_gateway_topup, gateway_order_id)
+        match = re.match(r'^GUEST-(\d+)-[A-F0-9]+$', str(topup.get('order_ref', '')))
+        if not match:
+            raise HTTPException(400, 'Not a guest checkout order')
+        quantity = int(match.group(1))
+        if topup.get('status') == 'paid':
+            order = await asyncio.to_thread(
+                service.purchase, topup['user_id'], quantity,
+                f'guest:{gateway_order_id}', include_emails=True, platform='web',
+            )
+            return JSONResponse({'ok': True, 'status': 'PAID', 'quantity': quantity, 'order': order})
         gw = get_gateway()
         topup = await asyncio.to_thread(service.get_gateway_topup, gateway_order_id)
         match = re.match(r'^GUEST-(\d+)-[A-F0-9]+$', str(topup.get('order_ref', '')))
@@ -636,15 +678,7 @@ def create_app(service, settings, auth_client=None, gateway=None):
         if status != 'PAID':
             return JSONResponse({'ok': True, 'status': status, 'quantity': quantity})
 
-        paid_at = None
-        raw_paid = gw_order.get('paid_at')
-        if isinstance(raw_paid, str) and raw_paid.strip():
-            try:
-                paid_at = datetime.fromisoformat(raw_paid.replace('Z', '+00:00'))
-                if paid_at.tzinfo is None:
-                    paid_at = paid_at.replace(tzinfo=UTC)
-            except ValueError:
-                paid_at = None
+        paid_at = _parse_iso_utc(gw_order.get('paid_at'))
         await asyncio.to_thread(
             service.complete_gateway_topup,
             gateway_order_id,
@@ -736,14 +770,14 @@ def create_app(service, settings, auth_client=None, gateway=None):
                     'off_alloc': round(-seg_avail, 2), 'off_del': round(-(seg_avail + seg_alloc), 2),
                 }
         except Exception:  # noqa: BLE001 - optional chart data
-            pass
+            charts.pop('inventory', None)
 
         if isinstance(summary, dict) and ('total_topup_units' in summary or 'total_sales_units' in summary):
             topup_u = int(summary.get('total_topup_units', 0) or 0)
             sales_u = int(summary.get('total_sales_units', 0) or 0)
             max_u = max(topup_u, sales_u, 1)
-            bank_cnt = sum(1 for t in topups_list if t.get('provider') == 'ธนาคาร')
-            binance_cnt = sum(1 for t in topups_list if t.get('provider') == 'Binance')
+            bank_cnt = sum(1 for t in topups_list if t.get('provider') in ('ธนาคาร', 'Gateway (ธนาคาร)'))
+            binance_cnt = sum(1 for t in topups_list if t.get('provider') in ('Binance', 'Gateway (USDT)'))
             prov_max = max(bank_cnt, binance_cnt, 1)
             charts['credit_flow'] = {
                 'topup_units': topup_u,

@@ -27,6 +27,11 @@ def _ids(raw: str) -> frozenset[int]:
     return values
 
 
+def _parse_allowed_hosts(env: Mapping[str, str], default_host: str) -> tuple[str, ...]:
+    configured = [v.strip() for v in env.get("ALLOWED_HOSTS", default_host).split(",") if v.strip()]
+    return tuple(dict.fromkeys([*configured, "127.0.0.1", "localhost"]))
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str = field(default="", repr=False)
@@ -134,7 +139,7 @@ class Settings:
             web_admin_subjects=frozenset(v.strip() for v in env.get("WEB_ADMIN_SUBJECTS", "").split(",") if v.strip()),
             session_secret=env.get("SESSION_SECRET", ""),
             public_base_url=public_url,
-            allowed_hosts=tuple(v.strip() for v in env.get("ALLOWED_HOSTS", parsed.hostname or "localhost").split(",") if v.strip()),
+            allowed_hosts=_parse_allowed_hosts(env, parsed.hostname or "localhost"),
             discord_topup_webhook_url=env.get("DISCORD_TOPUP_WEBHOOK_URL", ""),
             discord_order_webhook_url=env.get("DISCORD_ORDER_WEBHOOK_URL", ""),
             price_units=price_units, topup_precision=precision,

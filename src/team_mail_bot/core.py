@@ -1,4 +1,5 @@
 """Transactional application boundary shared by Telegram, web and workers."""
+import logging
 import re
 import secrets
 from datetime import UTC, date, datetime, time, timedelta
@@ -30,6 +31,7 @@ from .models import (
 )
 
 UNITS = 100_000_000
+LOG = logging.getLogger(__name__)
 MAX_UNITS = 9_000_000_000_000_000
 BANK_RATE_SATANG = 3_450
 MAX_BANK_RATE_SATANG = 1_000_000_000
@@ -288,16 +290,24 @@ class AppService:
                 [BankPayment.status == 'paid', BankTopup.status == 'paid'],
                 (BankPayment.amount_satang, BankTopup.credited_units),
                 joined=(BankTopup, BankPayment.topup_id == BankTopup.id))
+            gw_usdt_total, gw_usdt_days = aggregate(
+                session, GatewayTopup, GatewayTopup.paid_at,
+                [GatewayTopup.status == 'paid', GatewayTopup.currency == 'USDT'],
+                (GatewayTopup.amount_units, GatewayTopup.credited_units))
+            gw_bank_total, gw_bank_days = aggregate(
+                session, GatewayTopup, GatewayTopup.paid_at,
+                [GatewayTopup.status == 'paid', GatewayTopup.currency == 'THB'],
+                (func.coalesce(GatewayTopup.amount_satang, 0), GatewayTopup.credited_units))
 
             totals = {
                 'emails_delivered': int(order_total[0] or 0) + int(partial_total[0] or 0),
                 'credits_sold_units': int(order_total[1] or 0) + int(partial_total[1] or 0),
                 'credits_refunded_units': int(refund_total[0] or 0),
                 'credits_refunded_sales_units': int(sales_refund_total[0] or 0),
-                'binance_received_units': int(binance_total[0] or 0),
-                'binance_credits_units': int(binance_total[1] or 0),
-                'bank_received_satang': int(bank_total[0] or 0),
-                'bank_credits_units': int(bank_total[1] or 0),
+                'binance_received_units': int(binance_total[0] or 0) + int(gw_usdt_total[0] or 0),
+                'binance_credits_units': int(binance_total[1] or 0) + int(gw_usdt_total[1] or 0),
+                'bank_received_satang': int(bank_total[0] or 0) + int(gw_bank_total[0] or 0),
+                'bank_credits_units': int(bank_total[1] or 0) + int(gw_bank_total[1] or 0),
             }
             totals['credits_net_units'] = (totals['credits_sold_units']
                                            - totals['credits_refunded_sales_units'])
@@ -320,13 +330,16 @@ class AppService:
         add_days(refund_days, ('credits_refunded_units',))
         add_days(sales_refund_days, ('credits_refunded_sales_units',))
         add_days(binance_days, ('binance_received_units', 'binance_credits_units'))
+        add_days(gw_usdt_days, ('binance_received_units', 'binance_credits_units'), additive=True)
         add_days(bank_days, ('bank_received_satang', 'bank_credits_units'))
+        add_days(gw_bank_days, ('bank_received_satang', 'bank_credits_units'), additive=True)
 
         truncated = False
         if all_time:
             truncated = (len(daily) > 30
                          or any(len(rows) > 30 for rows in
-                                (order_days, partial_days, refund_days, binance_days, bank_days)))
+                                (order_days, partial_days, refund_days, binance_days,
+                                 gw_usdt_days, bank_days, gw_bank_days)))
             daily_rows = []
             for day, values in sorted(daily.items())[-30:]:
                 row = {'date': day, **values}
@@ -926,6 +939,8 @@ class AppService:
             existing = session.scalar(select(GatewayTopup).where(
                 GatewayTopup.gateway_order_id == gateway_order_id.strip()))
             if existing:
+                if existing.user_id != user_id:
+                    raise DomainError('Gateway order already belongs to another user')
                 return dto(existing)
             row = GatewayTopup(
                 id=str(uuid4()),
@@ -945,43 +960,87 @@ class AppService:
             session.flush()
             return dto(row)
 
+    def _auto_fulfill_guest_checkout(self, user_id, platform, order_ref, gateway_order_id):
+        if platform != 'web' or not isinstance(order_ref, str):
+            return
+        match = re.match(r'^GUEST-(\d+)-[A-F0-9]+$', order_ref.strip())
+        if not match:
+            return
+        quantity = int(match.group(1))
+        try:
+            self.purchase(
+                user_id, quantity, f'guest:{gateway_order_id}',
+                include_emails=False, platform='web',
+            )
+        except DomainError as exc:
+            LOG.warning(
+                'Guest checkout auto-fulfillment deferred for gateway_order_id=%s user_id=%s (%s)',
+                gateway_order_id, user_id, type(exc).__name__,
+            )
+            return
+
     def complete_gateway_topup(self, gateway_order_id, *, paid_at=None, order_ref=None):
         if not isinstance(gateway_order_id, str) or not gateway_order_id.strip():
             raise DomainError('Invalid gateway order ID')
+        clean_id = gateway_order_id.strip()
         with self.factory.begin() as session:
             row = session.scalar(select(GatewayTopup).where(
-                GatewayTopup.gateway_order_id == gateway_order_id.strip()).with_for_update())
+                GatewayTopup.gateway_order_id == clean_id).with_for_update())
             if row is None:
                 raise DomainError('Gateway top-up not found')
             reference = 'gateway:' + row.gateway_order_id
             previous = session.scalar(select(Ledger).where(Ledger.reference == reference))
+            effective_platform = row.platform or 'telegram'
             if previous or row.status == 'paid':
-                return {'status': 'paid', 'topup_id': row.id, 'user_id': row.user_id,
-                        'balance_units': previous.after_units if previous else self._user(session, row.user_id).balance_units}
-            user = self._user(session, row.user_id, True)
-            self._ledger(session, user, row.credited_units, reference, f'Gateway top-up ({row.payment_method})')
-            row.status = 'paid'
-            row.paid_at = aware(paid_at) if isinstance(paid_at, datetime) else utcnow()
-            if order_ref and isinstance(order_ref, str):
-                row.order_ref = order_ref.strip()[:128]
-            payload = {'topup_id': row.id, 'user_id': user.id, 'user_name': user.name,
-                       'platform': row.platform or user.platform or 'telegram',
-                       'amount_units': row.credited_units, 'balance_units': user.balance_units}
-            if (row.platform or user.platform or 'telegram') == 'telegram':
-                self._enqueue(session, 'telegram_topup', payload, 'telegram_gateway_topup:' + row.id)
-            self._enqueue(session, 'discord_topup', payload, 'discord_gateway_topup:' + row.id)
-            return {'status': 'paid', 'topup_id': row.id, 'user_id': user.id, 'balance_units': user.balance_units}
+                result = {
+                    'status': 'paid', 'topup_id': row.id, 'user_id': row.user_id,
+                    'balance_units': previous.after_units if previous else self._user(session, row.user_id).balance_units,
+                }
+                effective_ref = row.order_ref
+                row_user_id = row.user_id
+            else:
+                user = self._user(session, row.user_id, True)
+                effective_platform = row.platform or user.platform or 'telegram'
+                self._ledger(session, user, row.credited_units, reference, f'Gateway top-up ({row.payment_method})')
+                row.status = 'paid'
+                row.paid_at = aware(paid_at) if isinstance(paid_at, datetime) else utcnow()
+                if order_ref and isinstance(order_ref, str):
+                    row.order_ref = order_ref.strip()[:128]
+                payload = {'topup_id': row.id, 'user_id': user.id, 'user_name': user.name,
+                           'platform': effective_platform,
+                           'amount_units': row.credited_units, 'balance_units': user.balance_units}
+                if effective_platform == 'telegram':
+                    self._enqueue(session, 'telegram_topup', payload, 'telegram_gateway_topup:' + row.id)
+                self._enqueue(session, 'discord_topup', payload, 'discord_gateway_topup:' + row.id)
+                result = {'status': 'paid', 'topup_id': row.id, 'user_id': user.id, 'balance_units': user.balance_units}
+                effective_ref = row.order_ref
+                row_user_id = user.id
+        self._auto_fulfill_guest_checkout(row_user_id, effective_platform, effective_ref, clean_id)
+        return result
 
-    def mark_gateway_topup_status(self, gateway_order_id, status):
+    def mark_gateway_topup_status(self, gateway_order_id, status, *, user_id=None):
         if status not in ('expired', 'cancelled', 'failed'):
             raise DomainError('Invalid gateway top-up status')
+        if user_id is not None:
+            positive_id(user_id)
         with self.factory.begin() as session:
             row = session.scalar(select(GatewayTopup).where(
                 GatewayTopup.gateway_order_id == str(gateway_order_id).strip()).with_for_update())
-            if row is None:
-                raise DomainError('Gateway top-up not found')
+            if row is None or (user_id is not None and row.user_id != user_id):
+                raise DomainError('ไม่พบรายการเติมเครดิตนี้' if user_id is not None else 'Gateway top-up not found')
             if row.status == 'pending':
                 row.status = status
+            return dto(row)
+
+    def get_user_gateway_topup(self, user_id, gateway_order_id):
+        positive_id(user_id)
+        if not isinstance(gateway_order_id, str) or not gateway_order_id.strip():
+            raise DomainError('ไม่พบรายการเติมเครดิตนี้')
+        with self.factory() as session:
+            row = session.scalar(select(GatewayTopup).where(
+                GatewayTopup.gateway_order_id == gateway_order_id.strip()))
+            if row is None or row.user_id != user_id:
+                raise DomainError('ไม่พบรายการเติมเครดิตนี้')
             return dto(row)
 
     def list_pending_gateway_topups(self):

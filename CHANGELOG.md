@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-15
+
+### Fixed
+- Aligned `PaymentGatewayClient` with `NethinatService_AutoPayment` v1.16.2 authentication and whole-baht credit top-up contract: auto-stripped `<SOURCE>:` / `ADMIN:` prefixes from `PAYMENT_GATEWAY_API_KEY` before sending `X-API-Key`, enforced whole-integer Baht validation (`amountMode: "WHOLE_BAHT"`), and defaulted all gateway orders to `orderType: "CREDIT_TOPUP"` so concurrent amount collisions only add whole Baht (`+`) and never discount (`-`).
+- Added `PaymentGatewayClient.cancel_order()` and wired Telegram `gwcancel` / `gwcheck` with strict `user_id` ownership verification, gateway cancellation to release the 1-User Active Pending Lock, race-safe `PAID` recovery, and rollback protection when gateway cancel fails transiently.
+- Preserved upstream HTTP status codes on `PaymentGatewayError` so HTTP `409 Conflict` active pending locks surface a clear Thai prompt in Telegram and HTTP `409` (instead of `502`) on Store API routes.
+- Deferred guest user creation in `POST /api/v1/store/guest-checkout` until after gateway order creation, forwarded `customer_ip` / `X-Customer-IP` with `userId: "guest"` for 1-IP pending reuse without orphan user rows, added immediate idempotent email allocation when webhooks/poller settle a guest checkout order, and skipped redundant upstream status checks when a guest order is already locally `paid`.
+- Isolated per-order exceptions inside `GatewayPaymentPoller.poll_once()` so one failing upstream order cannot block reconciliation of other pending top-ups.
+- Included `127.0.0.1` and `localhost` automatically in `Settings.allowed_hosts` so internal callbacks to `/webhooks/payment-paid` pass `TrustedHostMiddleware` without requiring manual `ALLOWED_HOSTS` edits.
+- Extended `RedactingFormatter` in `logging_utils.py` to redact `payment_gateway_api_key` (both raw and prefix-stripped), `payment_gateway_webhook_secret`, `store_api_key`, and `slipok_api_key`.
+- Included paid `GatewayTopup` THB and USDT receipts in `AppService.sales_report()`, added composite index `ix_gateway_topups_status_paid_at`, and updated the Pearl City dashboard credit-flow chart to count `Gateway (ธนาคาร)` and `Gateway (USDT)` requests.
+- Updated `docs/WEB_GUEST_CHECKOUT_API.md` to reflect raw gateway key configuration, `customer_ip` forwarding, and whole-baht plus-only amounts.
+
 ## [Unreleased] - 2026-10-24
 
 ### Fixed
