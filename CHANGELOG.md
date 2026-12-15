@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-16
+
+### Performance & Operations
+- Eliminated browser GPU/CPU spikes and scroll stutter on the Pearl City Admin Web Panel and Login page (Option 2 Eco Ocean mode): removed all `backdrop-filter: blur(...)` layers over animated canvases in `pearl.css` and `login.css` with higher-contrast frosted card surfaces, scaled WebGL ocean buffers down to `0.35x` (admin) / `0.40x` (login) with `powerPreference: 'low-power'`, simplified fragment shaders to `mediump` 2-octave `fbm`, capped `#fx-canvas` at `1x` DPR with O(1) swap-pop particles, capped animation at `24 FPS`, paused `requestAnimationFrame` immediately on hidden tabs (`visibilitychange`) and after `12s`–`15s` idle, rendered a single static frame under `prefers-reduced-motion`, added `webglcontextlost` fallback to CSS ocean gradients, cached login card bounds on resize, and added `?v=2` static asset cache-busting query strings in `admin.html` and `login.html`.
+- Accelerated admin page navigation: enabled `Cache-Control: public, max-age=3600` strictly on `GET`/`HEAD` `/static/*` `2xx`/`3xx` responses while preserving `Cache-Control: no-store` on all HTML, API, webhook, and error responses; added a 90-second `verified_until` TTL cache on frozen `Session` records in `admin_web.py` while keeping immediate (0-second) fail-closed `web_admin_subjects` revocation and post-`/logout` TOCTOU rejection.
+- Consolidated remote database roundtrips in `core.py`: reduced `AppService.summary()` from 16 queries to 2, combined top-up provider counts in `dashboard_feeds()` from 4 queries to 1, and reduced `sales_report()` from 16 queries to <= 7 for bounded ranges and <= 30-day all-time reports (merging THB/USDT `GatewayTopup` metrics and avoiding redundant grand-total queries when daily rows are untruncated).
+- Added 5 TDD regression tests in `tests/test_admin_perf_optimizations.py` and verified 328 passed, 9 PostgreSQL integration tests skipped (`TEST_DATABASE_URL` unset), 0 failed, 87% coverage, Ruff 0 errors, JS `node --check` 0 errors, and parallel Performance + Security/Code subagent reviews with 0 CRITICAL/HIGH issues.
+
 ## [Unreleased] - 2026-12-15
 
 ### Security

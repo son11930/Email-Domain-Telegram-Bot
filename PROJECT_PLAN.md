@@ -1,5 +1,24 @@
 # Project Plan
 
+## งานติดตาม: ลดการใช้ CPU/GPU หน้า Admin Web (โหมดประหยัดสเปก แบบที่ 2) และเร่งความเร็วโหลดหน้า/Query
+
+- สถานะ: แก้ไข ผ่านการตรวจจาก Performance Optimizer & Security/Code Reviewer subagents (0 CRITICAL / 0 HIGH) และทดสอบครบแล้ว (2026-12-16) — 328 passed, 9 PostgreSQL integration tests skipped (ต้องใช้ `TEST_DATABASE_URL`), 0 failed, coverage 87%, Ruff 0 errors, `node --check` ผ่าน, `git diff --check` ผ่าน; กำลัง commit, push และ deploy ขึ้น VPS
+- เป้าหมาย: ลดภาระ CPU/GPU ของหน้า Admin Web Panel (Pearl City Underwater) ให้ลื่นไม่กระตุกโดยคงแอนิเมชันน้ำทะเลและปลาแบบประหยัดสเปก (แบบที่ 2) พร้อมเร่งความเร็วการเปลี่ยนหน้าและโหลดรายงานบน Supabase PostgreSQL
+- แผนการแก้ไข:
+  1. **Frontend Eco Ocean & CSS (`pearl.css`, `login.css`, `pearl.js`, `login-ocean.js`, `admin.html`, `login.html`)**:
+     - ลบ `backdrop-filter: blur(...)` / `-webkit-backdrop-filter` ออกจากทุกการ์ดและแถบเมนู (`.sidebar`, `.topbar`, `.card`, `.kpi-card`, `.login-card`, `.brand-pill`, `.icon-btn`) และปรับความทึบพื้นผิวการ์ดให้คมชัดอ่านง่ายแทน
+     - ลดความละเอียด `#ocean-canvas` เหลือสเกลประหยัด (`0.35` หน้าแอดมิน / `0.40` หน้าล็อกอิน), ใช้ `powerPreference: 'low-power'`, ปรับ fragment shader เป็น `mediump` + `fbm` 2 octaves (2 calls), จำกัด `#fx-canvas` ที่ 1x DPR และลดจำนวนอนุภาคพร้อมใช้ swap-pop
+     - ล็อกเฟรมเรตที่ 24 FPS, หยุด `requestAnimationFrame` ทันทีเมื่อพับแท็บ (`visibilitychange`), หยุดอัตโนมัติเมื่อไม่ใช้งานเกิน 12–15 วินาที (ปลุกทันทีเมื่อขยับเมาส์/สกรอลล์/กดคีย์), และเรนเดอร์เฟรมนิ่งครั้งเดียวเมื่อเปิด `prefers-reduced-motion`
+     - เพิ่ม query version `?v=2` ให้ไฟล์ static ใน `admin.html` และ `login.html`
+  2. **Server Caching & Auth TTL (`admin_web.py`)**:
+     - เปิด `Cache-Control: public, max-age=3600` เฉพาะคำขอ `GET`/`HEAD` ที่ `/static/*` และสถานะ `200–399` โดยคง `Cache-Control: no-store` สำหรับหน้า HTML, API, webhook และ error responses ทั้งหมด
+     - เพิ่ม TTL cache 90 วินาที (`verified_until` บน frozen `Session`) สำหรับ `auth.verify()` โดยยังคงตรวจสิทธิ์ `settings.web_admin_subjects` ทุกคำขอแบบ fail-closed (ถอดสิทธิ์มีผลทันที 0 วินาที)
+  3. **SQL Roundtrip Consolidation (`core.py`)**:
+     - ยุบ `summary()` จาก 16 queries เหลือ 2 queries (รวม scalar subqueries + อ่าน `Setting` 1 รอบ)
+     - ยุบตัวนับ topup providers ใน `dashboard_feeds()` จาก 4 queries เหลือ 1 query
+     - ยุบ `sales_report()` สำหรับช่วงวันที่และ `all_time` ที่มีข้อมูล <= 30 วันจาก 16 queries เหลือ <= 7 queries (รวม `GatewayTopup` THB+USDT เป็น 1 query และคำนวณผลรวมจากแถวรายวันเมื่อไม่ถูกตัดทอน)
+- การตรวจสอบ: เขียน TDD tests ใน `tests/test_admin_perf_optimizations.py` ก่อนแก้โค้ด, รัน `node --check`, `pytest` (coverage >= 80%), `ruff check`, `git diff --check`, เรียก specialized subagents ตรวจ Performance และ Security/Code Review แบบขนาน, อัปเดต `CHANGELOG.md`, push GitHub และ deploy + smoke test บน VPS
+
 ## งานติดตาม: แก้ไขผลตรวจ Security & Bug Audit รอบใหญ่ 4 มุมมอง (`/swarm`)
 
 - สถานะ: แก้ไขครบ 100%, ผ่าน code & security review (0 CRITICAL / 0 HIGH / 0 MEDIUM ค้าง) และทดสอบครบแล้ว (2026-12-15) — 323 passed, 9 PostgreSQL integration tests skipped (ต้องใช้ `TEST_DATABASE_URL`), 0 failed, coverage 87% (รวม 55 TDD regression tests ใหม่ใน `tests/test_audit_core_db.py`, `tests/test_audit_bot_workers.py`, `tests/test_audit_web_ops.py`), Ruff 0 errors, `git diff --check` ผ่าน; กำลัง commit, push และ deploy ขึ้น VPS

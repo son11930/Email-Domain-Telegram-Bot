@@ -1,7 +1,7 @@
 :root {
   color-scheme: light;
   --ocean-bg: linear-gradient(165deg, #7cd4ea 0%, #3da8cf 32%, #13557a 72%, #071c32 100%);
-  --pc-card: rgba(255, 253, 251, 0.90);
+  --pc-card: rgba(255, 253, 251, 0.95);
   --pc-card-solid: #fffdfb;
   --pc-card-subtle: #effafd;
   --pc-pearl-pink: #f7dce6;
@@ -26,7 +26,7 @@
 html.dark {
   color-scheme: dark;
   --ocean-bg: linear-gradient(170deg, #061426 0%, #08213d 48%, #030912 100%);
-  --pc-card: rgba(14, 42, 72, 0.88);
+  --pc-card: rgba(14, 42, 72, 0.94);
   --pc-card-solid: #0e2a48;
   --pc-card-subtle: rgba(17, 48, 82, 0.82);
   --pc-pearl-pink: rgba(168, 85, 247, 0.16);
@@ -129,8 +129,6 @@ code {
   bottom: 16px;
   width: var(--sidebar-w);
   background: var(--pc-card);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
   border: 1.5px solid var(--pc-rim);
   border-radius: 26px;
   box-shadow: var(--pc-shadow-lg);
@@ -252,8 +250,6 @@ code {
   padding: 12px 20px;
   margin-bottom: 20px;
   background: var(--pc-card);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   border: 1.5px solid var(--pc-rim);
   border-radius: 22px;
   box-shadow: var(--pc-shadow);
@@ -308,8 +304,6 @@ code {
 /* Cards & Surfaces */
 .card {
   background: var(--pc-card);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   border: 1.5px solid var(--pc-rim);
   border-radius: 24px;
   padding: 22px 24px;
@@ -375,8 +369,6 @@ code {
 
 .kpi-card {
   background: var(--pc-card);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border: 1.5px solid var(--pc-rim);
   border-radius: 22px;
   padding: 18px 20px;

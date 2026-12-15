@@ -48,6 +48,7 @@ _CSP_HEADER = (
     "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; "
     "object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 )
+_AUTH_VERIFY_TTL_SECONDS = 90.0
 
 
 def _client_ip(request: Request) -> str:
@@ -182,9 +183,14 @@ def _paid_needs_review_response(quantity: int) -> JSONResponse:
     }, status_code=409)
 
 
-def _apply_security_headers(response, public_base_url: str):
+def _apply_security_headers(response, public_base_url: str, *, cache_static: bool = False):
+    cache_control = (
+        'public, max-age=3600'
+        if cache_static and 200 <= getattr(response, 'status_code', 500) < 400
+        else 'no-store'
+    )
     headers = {
-        'Cache-Control': 'no-store',
+        'Cache-Control': cache_control,
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
         'X-Frame-Options': 'DENY',
@@ -430,6 +436,7 @@ class Session:
     expires: float
     token: str = ''
     subject: str = ''
+    verified_until: float = 0.0
 
 
 def amount(value):
@@ -508,9 +515,10 @@ def create_app(service, settings, auth_client=None, gateway=None):
 
     def session(request, required=True):
         key = request.cookies.get('admin_session', '')
+        now = time.time()
         with sessions_lock:
             current = app.state.sessions.get(key)
-            if not current or current.expires < time.time():
+            if not current or current.expires < now:
                 app.state.sessions.pop(key, None)
                 current = None
         if not current:
@@ -518,16 +526,34 @@ def create_app(service, settings, auth_client=None, gateway=None):
                 raise HTTPException(401, 'กรุณาเข้าสู่ระบบ')
             return None
         if required:
-            try:
-                subject = auth.verify(current.token)
-            except Exception:  # noqa: BLE001 - fail closed without leaking auth provider errors.
-                with sessions_lock:
-                    app.state.sessions.pop(key, None)
-                raise HTTPException(401, 'กรุณาเข้าสู่ระบบใหม่') from None
-            if subject != current.subject or subject not in settings.web_admin_subjects:
+            if not current.subject or current.subject not in settings.web_admin_subjects:
                 with sessions_lock:
                     app.state.sessions.pop(key, None)
                 raise HTTPException(401, 'ไม่มีสิทธิ์แอดมิน')
+            if current.verified_until <= now:
+                try:
+                    subject = auth.verify(current.token)
+                except Exception:  # noqa: BLE001 - fail closed without leaking auth provider errors.
+                    with sessions_lock:
+                        app.state.sessions.pop(key, None)
+                    raise HTTPException(401, 'กรุณาเข้าสู่ระบบใหม่') from None
+                if subject != current.subject or subject not in settings.web_admin_subjects:
+                    with sessions_lock:
+                        app.state.sessions.pop(key, None)
+                    raise HTTPException(401, 'ไม่มีสิทธิ์แอดมิน')
+                refreshed = Session(
+                    current.csrf, current.expires, current.token, current.subject,
+                    min(current.expires, now + _AUTH_VERIFY_TTL_SECONDS),
+                )
+                with sessions_lock:
+                    stored = app.state.sessions.get(key)
+                    if stored is None or stored.expires < now:
+                        raise HTTPException(401, 'กรุณาเข้าสู่ระบบ')
+                    if stored == current:
+                        app.state.sessions[key] = refreshed
+                        current = refreshed
+                    else:
+                        current = stored
         return current
 
     def limited(key, maximum=30, window=60, bucket='admin'):
@@ -612,7 +638,8 @@ def create_app(service, settings, auth_client=None, gateway=None):
                 return _apply_security_headers(_error_text_or_json(request, 'Client disconnected', 400), public_base)
             request._body = bytes(data)
         response = await call_next(request)
-        return _apply_security_headers(response, public_base)
+        is_static = request.method in ('GET', 'HEAD') and request.url.path.startswith('/static/')
+        return _apply_security_headers(response, public_base, cache_static=is_static)
 
     @app.exception_handler(HTTPException)
     async def error(request, exc):

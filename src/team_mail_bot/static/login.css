@@ -4,12 +4,12 @@
   --pc-deep: #0f293d;
   --pc-muted: #385c73;
   --pc-surface: #e4f5f7;
-  --pc-card: rgba(255, 253, 251, 0.94);
+  --pc-card: rgba(255, 253, 251, 0.96);
   --pc-card-subtle: #f3fafb;
   --pc-rim: #bfd9e4;
   --pc-accent: #2557e8;
   --pc-accent-hover: #1d4ed8;
-  --chrome-bg: rgba(255, 253, 251, 0.86);
+  --chrome-bg: rgba(255, 253, 251, 0.94);
   --chrome-border: rgba(255, 255, 255, 0.92);
   --card-shadow: 0 22px 60px rgba(7, 28, 50, 0.24);
   --coral: #e11d48;
@@ -21,12 +21,12 @@ html.dark {
   --pc-deep: #f0f9ff;
   --pc-muted: #a9d5ed;
   --pc-surface: #112b46;
-  --pc-card: rgba(12, 33, 56, 0.90);
+  --pc-card: rgba(12, 33, 56, 0.94);
   --pc-card-subtle: #112b46;
   --pc-rim: rgba(125, 211, 252, 0.26);
   --pc-accent: #60a5fa;
   --pc-accent-hover: #3b82f6;
-  --chrome-bg: rgba(10, 30, 54, 0.84);
+  --chrome-bg: rgba(10, 30, 54, 0.92);
   --chrome-border: rgba(103, 232, 249, 0.28);
   --card-shadow: 0 26px 70px rgba(0, 6, 16, 0.62);
   --coral: #fb7185;
@@ -108,8 +108,6 @@ body.is-error .vignette {
   border-radius: 999px;
   background: var(--chrome-bg);
   border: 1.5px solid var(--chrome-border);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   color: var(--pc-deep);
   font-family: "Kodchasan", "Noto Sans Thai", sans-serif;
   font-size: 13px;
@@ -124,8 +122,6 @@ body.is-error .vignette {
   border-radius: 50%;
   border: 1.5px solid var(--chrome-border);
   background: var(--chrome-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   color: var(--pc-deep);
   display: grid;
   place-items: center;
@@ -160,15 +156,11 @@ body.is-error .vignette {
   border-radius: 26px;
   padding: 30px 28px 24px;
   background: var(--pc-card);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
   border: 1.5px solid var(--pc-rim);
   border-top: 3px solid var(--pc-accent);
   box-shadow: var(--card-shadow);
   overflow: hidden;
   pointer-events: auto;
-  transform-style: preserve-3d;
-  will-change: transform;
   transition: border-color 0.25s ease, box-shadow 0.3s ease;
 }
 

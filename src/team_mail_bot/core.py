@@ -149,6 +149,133 @@ def _report_partial_delivery_query(session, start_utc, end_utc, *, limit, dialec
         query = query.where(Order.delivered_at >= start_utc, Order.delivered_at < end_utc)
     return query.group_by(day_expression).order_by(day_expression.desc()).limit(limit)
 
+
+def _sum_daily_rows(rows, metric_count: int) -> tuple[int, ...]:
+    return tuple(sum(int(row[i + 1] or 0) for row in rows) for i in range(metric_count))
+
+
+def _report_bounds(column, start_utc, end_utc):
+    clauses = [column.is_not(None)]
+    if start_utc is not None:
+        clauses.extend((column >= start_utc, column < end_utc))
+    return clauses
+
+
+def _aggregate_report(session, model, timestamp, conditions, metrics, *,
+                      start_utc, end_utc, all_time: bool, joined=None):
+    clauses = [*conditions, *_report_bounds(timestamp, start_utc, end_utc)]
+    grouped_query = _report_daily_query(
+        model, timestamp, session.bind.dialect.name, metrics,
+        limit=31 if all_time else 367)
+    if joined is not None:
+        grouped_query = grouped_query.join(*joined)
+    rows = session.execute(grouped_query.where(*clauses)).all()
+    if all_time and len(rows) > 30:
+        total_query = select(*[func.coalesce(func.sum(expr), 0) for expr in metrics]).select_from(model)
+        if joined is not None:
+            total_query = total_query.join(*joined)
+        return tuple(session.execute(total_query.where(*clauses)).one()), rows
+    return _sum_daily_rows(rows, len(metrics)), rows
+
+
+def _aggregate_partial_deliveries(session, start_utc, end_utc, *, all_time: bool):
+    rows = session.execute(_report_partial_delivery_query(
+        session, start_utc, end_utc, limit=31 if all_time else 367)).all()
+    if all_time and len(rows) > 30:
+        partial_jobs = _partial_email_jobs()
+        clauses = [Order.status.in_(('partial_failed', 'delivery_review')),
+                   *_report_bounds(Order.delivered_at, start_utc, end_utc)]
+        total_row = session.execute(select(
+            func.coalesce(func.sum(partial_jobs.c.delivered_count), 0),
+            func.coalesce(func.sum(Order.total_units), 0),
+        ).select_from(Order).join(partial_jobs, partial_jobs.c.order_id == Order.id).where(*clauses)).one()
+        return tuple(total_row), rows
+    return _sum_daily_rows(rows, 2), rows
+
+
+def _merge_report_days(daily: dict, zeros: dict, rows, value_keys, *, additive: bool = False) -> None:
+    for row in rows:
+        day = date.fromisoformat(row[0]) if isinstance(row[0], str) else row[0]
+        values = daily.setdefault(day, dict(zeros))
+        updates = dict(zip(value_keys, (int(value or 0) for value in row[1:]), strict=True))
+        if additive:
+            for key, value in updates.items():
+                values[key] += value
+        else:
+            values.update(updates)
+
+
+def _resolve_report_bounds(start_date, end_date, all_time):
+    if type(all_time) is not bool:
+        raise DomainError('Invalid report range')
+    if all_time:
+        if start_date is not None or end_date is not None:
+            raise DomainError('All-time report cannot include date bounds')
+        return None, None
+    if (not isinstance(start_date, date) or isinstance(start_date, datetime)
+            or not isinstance(end_date, date) or isinstance(end_date, datetime)
+            or start_date > end_date or (end_date - start_date).days >= 366):
+        raise DomainError('Invalid report date range')
+    bangkok = ZoneInfo('Asia/Bangkok')
+    start_utc = datetime.combine(start_date, time.min, bangkok).astimezone(UTC)
+    end_utc = datetime.combine(end_date + timedelta(days=1), time.min, bangkok).astimezone(UTC)
+    return start_utc, end_utc
+
+
+def _fetch_sales_aggregates(session, start_utc, end_utc, *, all_time: bool):
+    kw = {'start_utc': start_utc, 'end_utc': end_utc, 'all_time': all_time}
+    order = _aggregate_report(
+        session, Order, Order.delivered_at, [Order.status.in_(('delivered', 'refunded'))],
+        (Order.quantity, Order.total_units), **kw)
+    partial = _aggregate_partial_deliveries(session, start_utc, end_utc, all_time=all_time)
+    refund = _aggregate_report(
+        session, Ledger, Ledger.created_at,
+        [or_(Ledger.reference.like('refund:%'), Ledger.reference.like('delivery-refund:%')),
+         Ledger.delta_units > 0], (Ledger.delta_units,), **kw)
+    sales_refund = _aggregate_report(
+        session, Ledger, Ledger.created_at,
+        [or_(Ledger.reference.like('refund:%'), Ledger.reference.like('delivery-refund:%')),
+         Ledger.delta_units > 0, Order.delivered_at.is_not(None)], (Ledger.delta_units,),
+        joined=(Order, or_(Ledger.reference == (literal('refund:') + Order.id),
+            Ledger.reference.like(literal('delivery-refund:') + Order.id + literal(':%')))), **kw)
+    binance = _aggregate_report(
+        session, Payment, Payment.occurred_at, [Payment.status == 'paid', Payment.currency == 'USDT'],
+        (Payment.amount_units, Payment.amount_units), **kw)
+    bank = _aggregate_report(
+        session, BankPayment, BankPayment.occurred_at, [BankPayment.status == 'paid', BankTopup.status == 'paid'],
+        (BankPayment.amount_satang, BankTopup.credited_units),
+        joined=(BankTopup, BankPayment.topup_id == BankTopup.id), **kw)
+    gateway = _aggregate_report(
+        session, GatewayTopup, GatewayTopup.paid_at,
+        [GatewayTopup.status == 'paid', GatewayTopup.currency.in_(('USDT', 'THB'))],
+        (case((GatewayTopup.currency == 'USDT', GatewayTopup.amount_units), else_=0),
+         case((GatewayTopup.currency == 'USDT', GatewayTopup.credited_units), else_=0),
+         case((GatewayTopup.currency == 'THB', func.coalesce(GatewayTopup.amount_satang, 0)), else_=0),
+         case((GatewayTopup.currency == 'THB', GatewayTopup.credited_units), else_=0)), **kw)
+    return order, partial, refund, sales_refund, binance, bank, gateway
+
+
+def _finalize_report_days(daily: dict, zeros: dict, raw_groups, *,
+                          all_time: bool, start_date, end_date):
+    if all_time:
+        truncated = len(daily) > 30 or any(len(rows) > 30 for rows in raw_groups)
+        daily_rows = [
+            {'date': day, **values,
+             'credits_net_units': values['credits_sold_units'] - values['credits_refunded_sales_units']}
+            for day, values in sorted(daily.items())[-30:]
+        ]
+        return daily_rows, truncated
+    daily_rows = []
+    current = start_date
+    while current <= end_date:
+        values = daily.get(current, dict(zeros))
+        daily_rows.append({
+            'date': current, **values,
+            'credits_net_units': values['credits_sold_units'] - values['credits_refunded_sales_units'],
+        })
+        current += timedelta(days=1)
+    return daily_rows, False
+
 class AppService:
     def __init__(self, session_factory, *, price_units=30_000_000, precision=4,
                  topup_ttl_seconds=480, max_order_quantity=1000, topup_daily_limit=3,
@@ -230,25 +357,41 @@ class AppService:
 
     def summary(self):
         with self.factory() as session:
-            count = lambda model, *clauses: int(session.scalar(select(func.count()).select_from(model).where(*clauses)) or 0)
-            paid_bank = count(BankPayment, BankPayment.status == 'paid')
-            paid_gateway = count(GatewayTopup, GatewayTopup.status == 'paid')
-            review_bank = count(BankPayment, BankPayment.status == 'needs_review')
-            review_gateway = count(GatewayTopup, GatewayTopup.fulfillment_status == 'needs_review')
-            sales_sum = session.scalar(select(func.coalesce(func.sum(Order.total_units), 0)).where(
-                Order.status.not_in(('failed', 'refunded'))))
-            topup_sum = (
-                int(session.scalar(select(func.coalesce(func.sum(Payment.amount_units), 0)).where(Payment.status == 'paid')) or 0)
-                + int(session.scalar(select(func.coalesce(func.sum(BankTopup.credited_units), 0)).where(BankTopup.status == 'paid')) or 0)
-                + int(session.scalar(select(func.coalesce(func.sum(GatewayTopup.credited_units), 0)).where(GatewayTopup.status == 'paid')) or 0)
-            )
-            return {'users': count(User), 'available_emails': count(Email, Email.status == 'available'),
-                    'orders': count(Order), 'successful_topups': count(Payment, Payment.status == 'paid') + paid_bank + paid_gateway,
-                    'needs_review': count(Payment, Payment.status == 'needs_review') + review_bank + review_gateway,
-                    'pending_outbox': count(Outbox, Outbox.status.in_(('pending', 'processing'))),
-                    'total_sales_units': int(sales_sum or 0),
-                    'total_topup_units': topup_sum,
-                    'price_units': self._read_price(session), 'bank_rate_satang': self._read_bank_rate(session)}
+            sc = lambda expr, *clauses: select(expr).where(*clauses).scalar_subquery()
+            row = session.execute(select(
+                sc(func.count(User.id)),
+                sc(func.count(Email.id), Email.status == 'available'),
+                sc(func.count(Order.id)),
+                sc(func.coalesce(func.sum(Order.total_units), 0), Order.status.not_in(('failed', 'refunded'))),
+                sc(func.count(Payment.transaction_id), Payment.status == 'paid'),
+                sc(func.count(Payment.transaction_id), Payment.status == 'needs_review'),
+                sc(func.coalesce(func.sum(Payment.amount_units), 0), Payment.status == 'paid'),
+                sc(func.count(BankPayment.trans_ref), BankPayment.status == 'paid'),
+                sc(func.count(BankPayment.trans_ref), BankPayment.status == 'needs_review'),
+                sc(func.coalesce(func.sum(BankTopup.credited_units), 0), BankTopup.status == 'paid'),
+                sc(func.count(GatewayTopup.id), GatewayTopup.status == 'paid'),
+                sc(func.count(GatewayTopup.id), GatewayTopup.fulfillment_status == 'needs_review'),
+                sc(func.coalesce(func.sum(GatewayTopup.credited_units), 0), GatewayTopup.status == 'paid'),
+                sc(func.count(Outbox.id), Outbox.status.in_(('pending', 'processing'))),
+            )).one()
+            cfg = dict(session.execute(
+                select(Setting.name, Setting.value).where(Setting.name.in_(('price_units', 'bank_rate_satang')))
+            ).all())
+            bank_rate = cfg.get('bank_rate_satang', BANK_RATE_SATANG)
+            if type(bank_rate) is not int or not 0 < bank_rate <= MAX_BANK_RATE_SATANG:
+                raise DomainError('Invalid bank credit rate setting')
+            return {
+                'users': int(row[0] or 0),
+                'available_emails': int(row[1] or 0),
+                'orders': int(row[2] or 0),
+                'successful_topups': int(row[4] or 0) + int(row[7] or 0) + int(row[10] or 0),
+                'needs_review': int(row[5] or 0) + int(row[8] or 0) + int(row[11] or 0),
+                'pending_outbox': int(row[13] or 0),
+                'total_sales_units': int(row[3] or 0),
+                'total_topup_units': int(row[6] or 0) + int(row[9] or 0) + int(row[12] or 0),
+                'price_units': cfg.get('price_units', self.price_units),
+                'bank_rate_satang': bank_rate,
+            }
 
     def dashboard_feeds(self):
         bangkok = ZoneInfo('Asia/Bangkok')
@@ -258,16 +401,12 @@ class AppService:
         with self.factory() as session:
             inv_rows = session.execute(select(Email.status, func.count()).group_by(Email.status)).all()
             inv_map = {status: int(cnt or 0) for status, cnt in inv_rows}
-            bank_cnt = (
-                int(session.scalar(select(func.count()).select_from(BankTopup)) or 0)
-                + int(session.scalar(select(func.count()).select_from(GatewayTopup).where(
-                    GatewayTopup.payment_method != 'USDT_BEP20')) or 0)
-            )
-            binance_cnt = (
-                int(session.scalar(select(func.count()).select_from(Topup)) or 0)
-                + int(session.scalar(select(func.count()).select_from(GatewayTopup).where(
-                    GatewayTopup.payment_method == 'USDT_BEP20')) or 0)
-            )
+            counts = session.execute(select(
+                select(func.count(BankTopup.id)).scalar_subquery(),
+                select(func.count(GatewayTopup.id)).where(GatewayTopup.payment_method != 'USDT_BEP20').scalar_subquery(),
+                select(func.count(Topup.id)).scalar_subquery(),
+                select(func.count(GatewayTopup.id)).where(GatewayTopup.payment_method == 'USDT_BEP20').scalar_subquery(),
+            )).one()
             daily_rows = session.execute(
                 _dashboard_daily_orders_query(start_utc, session.bind.dialect.name)
             ).all()
@@ -282,7 +421,10 @@ class AppService:
                     'allocated': inv_map.get('allocated', 0),
                     'deleted': inv_map.get('deleted', 0),
                 },
-                'provider_counts': {'bank_count': bank_cnt, 'binance_count': binance_cnt},
+                'provider_counts': {
+                    'bank_count': int(counts[0] or 0) + int(counts[1] or 0),
+                    'binance_count': int(counts[2] or 0) + int(counts[3] or 0),
+                },
                 'daily_orders': [
                     {'date': d.isoformat(), 'label': d.strftime('%d/%m'), 'qty': qty_by_day.get(d, 0)}
                     for d in days
@@ -292,150 +434,44 @@ class AppService:
             }
 
     def sales_report(self, start_date=None, end_date=None, *, all_time=False):
-        if type(all_time) is not bool:
-            raise DomainError('Invalid report range')
-        if all_time:
-            if start_date is not None or end_date is not None:
-                raise DomainError('All-time report cannot include date bounds')
-            start_utc = end_utc = None
-        else:
-            if (not isinstance(start_date, date) or isinstance(start_date, datetime)
-                    or not isinstance(end_date, date) or isinstance(end_date, datetime)
-                    or start_date > end_date or (end_date - start_date).days >= 366):
-                raise DomainError('Invalid report date range')
-            bangkok = ZoneInfo('Asia/Bangkok')
-            start_utc = datetime.combine(start_date, time.min, bangkok).astimezone(UTC)
-            end_utc = datetime.combine(end_date + timedelta(days=1), time.min, bangkok).astimezone(UTC)
-
+        start_utc, end_utc = _resolve_report_bounds(start_date, end_date, all_time)
         zeros = {
             'emails_delivered': 0, 'credits_sold_units': 0, 'credits_refunded_units': 0,
             'credits_refunded_sales_units': 0, 'credits_net_units': 0,
             'binance_received_units': 0, 'binance_credits_units': 0,
             'bank_received_satang': 0, 'bank_credits_units': 0,
         }
-
-        def bounds(column):
-            clauses = [column.is_not(None)]
-            if start_utc is not None:
-                clauses.extend((column >= start_utc, column < end_utc))
-            return clauses
-
-        def aggregate(session, model, timestamp, conditions, metrics, *, joined=None):
-            query = select(*[func.coalesce(func.sum(expression), 0) for expression in metrics]).select_from(model)
-            grouped_query = _report_daily_query(
-                model, timestamp, session.bind.dialect.name, metrics,
-                limit=31 if all_time else 367)
-            if joined is not None:
-                query = query.join(*joined)
-                grouped_query = grouped_query.join(*joined)
-            clauses = [*conditions, *bounds(timestamp)]
-            total_row = session.execute(query.where(*clauses)).one()
-            daily_query = grouped_query.where(*clauses)
-            rows = session.execute(daily_query).all()
-            return tuple(total_row), rows
-
         with self.factory() as session:
-            order_total, order_days = aggregate(
-                session, Order, Order.delivered_at,
-                [Order.status.in_(('delivered', 'refunded'))],
-                (Order.quantity, Order.total_units))
-            partial_jobs = _partial_email_jobs()
-            partial_conditions = [Order.status.in_(('partial_failed', 'delivery_review')),
-                                  Order.delivered_at.is_not(None), *bounds(Order.delivered_at)]
-            partial_total = tuple(session.execute(select(
-                func.coalesce(func.sum(partial_jobs.c.delivered_count), 0),
-                func.coalesce(func.sum(Order.total_units), 0)).select_from(Order).join(
-                    partial_jobs, partial_jobs.c.order_id == Order.id).where(
-                        *partial_conditions)).one())
-            partial_days = session.execute(_report_partial_delivery_query(
-                session, start_utc, end_utc, limit=31 if all_time else 367)).all()
-            refund_total, refund_days = aggregate(
-                session, Ledger, Ledger.created_at,
-                [or_(Ledger.reference.like('refund:%'), Ledger.reference.like('delivery-refund:%')),
-                 Ledger.delta_units > 0],
-                (Ledger.delta_units,))
-            sales_refund_total, sales_refund_days = aggregate(
-                session, Ledger, Ledger.created_at,
-                [or_(Ledger.reference.like('refund:%'), Ledger.reference.like('delivery-refund:%')),
-                 Ledger.delta_units > 0, Order.delivered_at.is_not(None)],
-                (Ledger.delta_units,),
-                joined=(Order, or_(Ledger.reference == (literal('refund:') + Order.id),
-                    Ledger.reference.like(literal('delivery-refund:') + Order.id + literal(':%')))))
-            binance_total, binance_days = aggregate(
-                session, Payment, Payment.occurred_at,
-                [Payment.status == 'paid', Payment.currency == 'USDT'],
-                (Payment.amount_units, Payment.amount_units))
-            bank_total, bank_days = aggregate(
-                session, BankPayment, BankPayment.occurred_at,
-                [BankPayment.status == 'paid', BankTopup.status == 'paid'],
-                (BankPayment.amount_satang, BankTopup.credited_units),
-                joined=(BankTopup, BankPayment.topup_id == BankTopup.id))
-            gw_usdt_total, gw_usdt_days = aggregate(
-                session, GatewayTopup, GatewayTopup.paid_at,
-                [GatewayTopup.status == 'paid', GatewayTopup.currency == 'USDT'],
-                (GatewayTopup.amount_units, GatewayTopup.credited_units))
-            gw_bank_total, gw_bank_days = aggregate(
-                session, GatewayTopup, GatewayTopup.paid_at,
-                [GatewayTopup.status == 'paid', GatewayTopup.currency == 'THB'],
-                (func.coalesce(GatewayTopup.amount_satang, 0), GatewayTopup.credited_units))
+            (order_t, order_d), (part_t, part_d), (ref_t, ref_d), (sref_t, sref_d), (
+                bin_t, bin_d), (bank_t, bank_d), (gw_t, gw_d) = _fetch_sales_aggregates(
+                    session, start_utc, end_utc, all_time=all_time)
 
-            totals = {
-                'emails_delivered': int(order_total[0] or 0) + int(partial_total[0] or 0),
-                'credits_sold_units': int(order_total[1] or 0) + int(partial_total[1] or 0),
-                'credits_refunded_units': int(refund_total[0] or 0),
-                'credits_refunded_sales_units': int(sales_refund_total[0] or 0),
-                'binance_received_units': int(binance_total[0] or 0) + int(gw_usdt_total[0] or 0),
-                'binance_credits_units': int(binance_total[1] or 0) + int(gw_usdt_total[1] or 0),
-                'bank_received_satang': int(bank_total[0] or 0) + int(gw_bank_total[0] or 0),
-                'bank_credits_units': int(bank_total[1] or 0) + int(gw_bank_total[1] or 0),
-            }
-            totals['credits_net_units'] = (totals['credits_sold_units']
-                                           - totals['credits_refunded_sales_units'])
-
+        totals = {
+            'emails_delivered': int(order_t[0] or 0) + int(part_t[0] or 0),
+            'credits_sold_units': int(order_t[1] or 0) + int(part_t[1] or 0),
+            'credits_refunded_units': int(ref_t[0] or 0),
+            'credits_refunded_sales_units': int(sref_t[0] or 0),
+            'binance_received_units': int(bin_t[0] or 0) + int(gw_t[0] or 0),
+            'binance_credits_units': int(bin_t[1] or 0) + int(gw_t[1] or 0),
+            'bank_received_satang': int(bank_t[0] or 0) + int(gw_t[2] or 0),
+            'bank_credits_units': int(bank_t[1] or 0) + int(gw_t[3] or 0),
+        }
+        totals['credits_net_units'] = totals['credits_sold_units'] - totals['credits_refunded_sales_units']
         daily = {}
-
-        def add_days(rows, value_keys, *, additive=False):
-            for row in rows:
-                day = date.fromisoformat(row[0]) if isinstance(row[0], str) else row[0]
-                values = daily.setdefault(day, dict(zeros))
-                updates = dict(zip(value_keys, (int(value or 0) for value in row[1:]), strict=True))
-                if additive:
-                    for key, value in updates.items():
-                        values[key] += value
-                else:
-                    values.update(updates)
-
-        add_days(order_days, ('emails_delivered', 'credits_sold_units'))
-        add_days(partial_days, ('emails_delivered', 'credits_sold_units'), additive=True)
-        add_days(refund_days, ('credits_refunded_units',))
-        add_days(sales_refund_days, ('credits_refunded_sales_units',))
-        add_days(binance_days, ('binance_received_units', 'binance_credits_units'))
-        add_days(gw_usdt_days, ('binance_received_units', 'binance_credits_units'), additive=True)
-        add_days(bank_days, ('bank_received_satang', 'bank_credits_units'))
-        add_days(gw_bank_days, ('bank_received_satang', 'bank_credits_units'), additive=True)
-
-        truncated = False
-        if all_time:
-            truncated = (len(daily) > 30
-                         or any(len(rows) > 30 for rows in
-                                (order_days, partial_days, refund_days, binance_days,
-                                 gw_usdt_days, bank_days, gw_bank_days)))
-            daily_rows = []
-            for day, values in sorted(daily.items())[-30:]:
-                row = {'date': day, **values}
-                row['credits_net_units'] = (values['credits_sold_units']
-                                            - values['credits_refunded_sales_units'])
-                daily_rows.append(row)
-        else:
-            current = start_date
-            daily_rows = []
-            while current <= end_date:
-                values = daily.get(current, dict(zeros))
-                row = {'date': current, **values}
-                row['credits_net_units'] = (values['credits_sold_units']
-                                            - values['credits_refunded_sales_units'])
-                daily_rows.append(row)
-                current += timedelta(days=1)
+        _merge_report_days(daily, zeros, order_d, ('emails_delivered', 'credits_sold_units'))
+        _merge_report_days(daily, zeros, part_d, ('emails_delivered', 'credits_sold_units'), additive=True)
+        _merge_report_days(daily, zeros, ref_d, ('credits_refunded_units',))
+        _merge_report_days(daily, zeros, sref_d, ('credits_refunded_sales_units',))
+        _merge_report_days(daily, zeros, bin_d, ('binance_received_units', 'binance_credits_units'))
+        _merge_report_days(daily, zeros, bank_d, ('bank_received_satang', 'bank_credits_units'))
+        _merge_report_days(
+            daily, zeros, gw_d,
+            ('binance_received_units', 'binance_credits_units', 'bank_received_satang', 'bank_credits_units'),
+            additive=True,
+        )
+        daily_rows, truncated = _finalize_report_days(
+            daily, zeros, (order_d, part_d, ref_d, bin_d, bank_d, gw_d),
+            all_time=all_time, start_date=start_date, end_date=end_date)
         return {'all_time': all_time, 'start_date': start_date, 'end_date': end_date,
                 'daily': daily_rows, 'daily_truncated': truncated, 'totals': totals}
 
